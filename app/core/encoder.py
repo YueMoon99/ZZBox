@@ -91,6 +91,29 @@ ENC_MIN_W = 144
 ENC_MIN_H = 48
 ENC_LABEL = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
 
+# 每个编码器能封装的容器。导出对话框的「保存类型」就照这张表裁，
+# 不列出来的选项等于给用户挖坑：
+#   AV1 进不了 MOV —— ffmpeg 直接报 "av1 only supported in MP4, IPMP, and AVIF"，
+#   等它压完才失败，中间几分钟白等。
+#   顺序即下拉框里的顺序：MP4 是默认项，放第一个。
+ENC_CONTAINERS: dict[str, tuple[str, ...]] = {
+    "h264": ("mp4", "mov", "mkv"),
+    "hevc": ("mp4", "mov", "mkv"),
+    "av1": ("mp4", "mkv"),
+}
+
+
+def containers_for(encoder: str) -> tuple[str, ...]:
+    """该编码器支持的容器列表。未知编码器按全集处理，别把可选格式裁没了。"""
+    return ENC_CONTAINERS.get((encoder or "").lower(), ("mp4", "mov", "mkv"))
+
+
+def fit_container(encoder: str, container: str) -> str:
+    """把容器收敛到编码器支持的范围。上一次导出选的 MOV 留在设置里，
+    这次换成 AV1 就会炸在最后一步 —— 换成不支持的容器时退回 MP4。"""
+    allow = containers_for(encoder)
+    return container if container in allow else allow[0]
+
 
 def tonemap_chain(media: MediaInfo) -> str:
     """按素材自己的色彩标签拼色调映射链，标签缺失时按 HDR10 的常规值兜底。"""

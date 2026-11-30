@@ -8,7 +8,7 @@
   4. 导出保存对话框：文件名 / 保存类型 / 「保存至子文件夹」→
      ZZbox output.年.月.日.时.分 文件夹，位置写回「输出到」
   5. 点导出不再弹「合并为 1 个 / 按来源 / PNG / JPG」菜单，格式走保存类型
-  6. 图片队列选 PDF 时多图装订成一个 PDF
+  6. 图片导出不再选格式（格式跟面板走），视频的保存类型按当前编码器裁剪
 
 跑法：python tools/test_queue_and_export.py
 """
@@ -319,21 +319,61 @@ def main() -> int:
     )
     win._single_out_name = None
 
-    print("== 图片合成 PDF ==")
-    out_pdf = WORK / "落点" / "装订.pdf"
-    if out_pdf.exists():
-        out_pdf.unlink()
-    win._img_pdf_target = out_pdf
-    win._img_pdf_tmp = WORK / "pdf中间"
-    win._img_pdf_tmp.mkdir(exist_ok=True)
-    tmp_dir = win._img_pdf_tmp
-    mid = [make_png(win._img_pdf_tmp / f"{i:04d}.png", color=(30 + i * 80, 90, 160)) for i in range(2)]
-    win._img_pdf_files = [mid[0], mid[1], WORK / "不存在.png"]
-    win._img_bind_pdf(1.0)
-    check("多图装订成一个 PDF", out_pdf.exists() and out_pdf.stat().st_size > 500,
-          str(out_pdf.stat().st_size if out_pdf.exists() else 0))
-    check("中间目录用完即删", not tmp_dir.exists())
-    check("装订后目标状态已清空", win._img_pdf_target is None and win._img_pdf_files == [])
+    print("== 导出对话框：图片不选格式 / 视频按编码器裁剪 ==")
+    dlg_img = ExportDialog(None, mode="image", default_name="图", initial_dir=str(base))
+    check("图片对话框没有「保存类型」", not dlg_img.fmt_box.isVisibleTo(dlg_img))
+    dlg_img._accept()
+    ci = dlg_img.chosen()
+    check("图片导出不带格式 key", ci is not None and ci.fmt == "", getattr(ci, "fmt", "•"))
+
+    seen: dict[str, object] = {}
+
+    def grab(*a, **k):
+        seen.clear()
+        seen.update(k)
+        return ExportChoice(out_dir=base, filename="x", fmt="mp4", subdir=False)
+
+    ExportDialog.get_choice = staticmethod(grab)
+    try:
+        win._tab = 0
+        win.enc_chips.set_value("h264", emit=True)
+        MainWindow._ask_export(win, "video", count=1)  # 实例上被换成了假弹窗
+        h264_keys = [k for k, _ in (seen.get("formats") or [])]
+        check("H.264 → MP4 / MOV / MKV", h264_keys == ["mp4", "mov", "mkv"], str(h264_keys))
+        check("视频对话框保留保存类型", seen.get("show_format") is True)
+
+        win._tab = 1
+        win.ai_enc_chips.set_value("av1", emit=True)
+        MainWindow._ask_export(win, "video", count=1)
+        av1_keys = [k for k, _ in (seen.get("formats") or [])]
+        check("AV1 不给 MOV（封不进去）", av1_keys == ["mp4", "mkv"], str(av1_keys))
+
+        # 上一次导出记着 MOV，这次换 AV1：不收敛就会压完最后一秒才失败
+        win._export_container = "mov"
+        check("AV1 + 遗留 MOV → 退回 MP4", win._collect_ai().container == "mp4",
+              win._collect_ai().container)
+        win._export_container = "mp4"
+    finally:
+        ExportDialog.get_choice = _orig_get
+        win._tab = 0
+
+    # 图片导出不选格式：后缀跟面板走，keep 时跟源图
+    img_src = make_png(WORK / "后缀测试.png")
+    win.img_tab = 0
+    blank = ExportChoice(out_dir=base, filename="改名", fmt="", subdir=False)
+    win.img_fmt_chips.set_value("jpg", emit=True)
+    n1 = win._img_out_name(blank, img_src)
+    check("面板 JPG → 改名.jpg", n1 == "改名.jpg", str(n1))
+    win.img_fmt_chips.set_value("keep", emit=True)
+    n2 = win._img_out_name(blank, img_src)
+    check("面板保持原样 → 跟源图 .png", n2 == "改名.png", str(n2))
+    check(
+        "没填名字就不改名",
+        win._img_out_name(
+            ExportChoice(out_dir=base, filename="", fmt="", subdir=False), img_src
+        )
+        is None,
+    )
 
     win.close()
     pump(app)

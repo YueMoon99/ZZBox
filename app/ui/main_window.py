@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -67,6 +67,7 @@ from app.core.encoder import (
     build_strip_audio_cmd,
     compute_target,
     estimate_output_bytes,
+    fit_container,
     make_output_path,
     make_output_with_suffix,
 )
@@ -76,7 +77,6 @@ from app.core.image import (
     ImageSettings,
     build_ai_steps,
     build_compress_steps,
-    merge_images_to_pdf,
     out_format,
     plan_summary,
     preview_compress_bytes,
@@ -102,7 +102,7 @@ from app.core.pdf_images import PageStat, estimate_pdf, merge_pdf, stage_page
 from app.core.probe import EnvInfo, probe_environment, _find_tool
 from app.core.runner import EncodeRunner
 from app.ui import icons, style
-from app.ui.export_dialog import EXPORT_FORMATS, ExportChoice, ExportDialog
+from app.ui.export_dialog import ExportChoice, ExportDialog, video_formats
 from app.ui.page_grid import PageGrid
 from app.ui.tray import Tray
 from app.ui.widgets import (
@@ -115,7 +115,7 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.7.0"
+APP_VERSION = "v0.7.1"
 
 VIDEO_EXT = {
     ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".ts", ".m4v",
@@ -287,9 +287,6 @@ class MainWindow(QMainWindow):
         # ---- 导出保存对话框的结果 ----
         self._export_container = "mp4"          # 对话框选的视频容器
         self._single_out_name: str | None = None  # 单文件导出时用户指定的名字（含扩展名）
-        self._img_pdf_target: Path | None = None  # 图片队列合成 PDF 的目标文件
-        self._img_pdf_files: list[Path] = []      # 合成用的中间图片
-        self._img_pdf_tmp: Path | None = None     # 中间图片的临时目录
         self._quitting = False
         self._tray_hinted = False
         self.tray: Tray | None = None
@@ -3339,27 +3336,31 @@ class MainWindow(QMainWindow):
 
     def _collect(self) -> EncodeSettings:
         params = self._scale_params()
+        enc = self.enc_chips.value() or "hevc"
         return EncodeSettings(
-            encoder=self.enc_chips.value() or "hevc",
+            encoder=enc,
             mode=self.mode_chips.value() or "crf",
             crf=self.crf_slider.value(),
             bitrate_kbps=self.br_spin.value(),
             audio_mode=self.audio_chips.value() or "aac",
             output_dir=self.out_dir.text().strip(),
-            container=self._export_container or "mp4",
+            # 上一次导出选的容器留在 self._export_container 里：换成 AV1 再压
+            # 就会撞上「AV1 封不进 MOV」，到最后一秒才失败。这里先收一次。
+            container=fit_container(enc, self._export_container or "mp4"),
             **params,
         )
 
     def _collect_ai(self) -> AiSettings:
+        enc = self.ai_enc_chips.value() or "hevc"
         return AiSettings(
             scale=int(self.ai_scale_chips.value() or "0"),
             model=self.ai_model_chips.value() or DEFAULT_MODEL,
             interp=int(self.ai_interp_chips.value() or "1"),
-            encoder=self.ai_enc_chips.value() or "hevc",
+            encoder=enc,
             crf=18,
             denoise=int(self.ai_denoise_chips.value() or "0"),
             sharpen=int(self.ai_sharpen_chips.value() or "0"),
-            container=self._export_container or "mp4",
+            container=fit_container(enc, self._export_container or "mp4"),
             output_dir=self.out_dir.text().strip(),
         )
 
@@ -3552,10 +3553,10 @@ class MainWindow(QMainWindow):
         titles = {"video": "导出视频", "image": "导出图片", "pdf": "导出 PDF"}
         formats = None
         if mode == "video":
-            # AV1 封不进 MOV（ffmpeg: "av1 only supported in MP4 and AVIF"），
-            # 与其等它压完再报错，不如干脆不提供这个选项。
-            if self._collect().encoder == "av1":
-                formats = [f for f in EXPORT_FORMATS["video"] if f[0] != "mov"]
+            # 「保存类型」跟着当前页签的编码器走：视频压缩页看 enc_chips，
+            # AI 页看 ai_enc_chips —— 两页各有各的编码器，混用会给出错的选项。
+            enc = (self._collect_ai() if self._tab == 1 else self._collect()).encoder
+            formats = video_formats(enc)
         choice = ExportDialog.get_choice(
             self,
             title=titles.get(mode, "导出"),
@@ -3563,6 +3564,8 @@ class MainWindow(QMainWindow):
             default_name=default_name,
             initial_dir=init,
             formats=formats,
+            # 图片的格式在面板上选过了，导出只决定落点，不再让人重复选一遍
+            show_format=mode != "image",
         )
         if choice is None:
             return None
@@ -4010,21 +4013,10 @@ class MainWindow(QMainWindow):
         )
         if choice is None:
             return
-        self._single_out_name = self._single_name(choice, len(batch))
-        if choice.fmt == "pdf":
-            # 全部合成一个 PDF：每张图照常按面板参数处理（输出进临时目录），
-            # 全部跑完再装订成册
-            import tempfile as _tempfile
-
-            stem = choice.filename or "合并"
-            self._img_pdf_target = unique_path(choice.out_dir, stem, ".pdf")
-            self._img_pdf_tmp = Path(_tempfile.mkdtemp(prefix="zzbox_imgpdf_"))
-            self._img_pdf_files = []
-        else:
-            # 保存类型写回格式面板，队列「导出格式」列跟实际落盘一致
-            chips = self.img_ai_fmt if self.img_tab == 1 else self.img_fmt_chips
-            if chips.button(choice.fmt) is not None:
-                chips.set_value(choice.fmt, emit=True)
+        # 导出不再选格式 —— 面板上那排「格式」就是最终格式，这里只负责落点。
+        self._single_out_name = (
+            self._img_out_name(choice, batch[0]) if len(batch) == 1 else None
+        )
 
         for p in batch:
             st = self._img_state(p)
@@ -4039,6 +4031,21 @@ class MainWindow(QMainWindow):
         self._set_progress(0)
         self._img_refresh_count()
         self._img_run_next()
+
+    def _img_out_name(self, choice: ExportChoice, src: Path) -> str | None:
+        """单张图导出、用户又起了名字 → 返回「名字.后缀」。
+
+        后缀必须跟实际落盘的格式对上：面板选 JPG 就 .jpg；选「保持原样」时
+        按源图格式走 —— 否则会出现「文件名写 .png、内容其实是 jpg」。
+        """
+        if not choice.filename:
+            return None
+        s = self._collect_img()
+        if s.fmt != "keep":
+            return f"{choice.filename}.{s.fmt}"
+        info = self.img_cache.get(str(src)) or probe_image(src)
+        self.img_cache[str(src)] = info
+        return f"{choice.filename}.{out_format(info, s)}"
 
     def _img_run_next(self) -> None:
         """取下一张图，构造命令链丢给执行器。"""
@@ -4059,13 +4066,9 @@ class MainWindow(QMainWindow):
                 continue
 
             s = self._collect_img()
-            out_hint = ""
-            # 落点改道：PDF 装订中间件 → 临时目录；单文件用户指定名 → 用它
+            # 单文件导出且用户起了名字 → 用它；否则按默认规则（_压缩 / _超分Nx）
             out_path: Path | None = None
-            if self._img_pdf_target is not None and self._img_pdf_tmp is not None:
-                s = replace(s, fmt="png")   # 无损中间件，装订时再按质量压
-                out_path = self._img_pdf_tmp / f"{len(self._img_pdf_files):04d}.png"
-            elif self._single_out_name:
+            if self._single_out_name:
                 out_path = self._named_output(
                     Path(s.output_dir or path.parent) / self._single_out_name
                 )
@@ -4091,10 +4094,6 @@ class MainWindow(QMainWindow):
                     self.env.ffmpeg, path, s, info, out_path=out_path
                 )
                 cleanups = []
-            if out_path is not None and out and str(out):
-                if self._img_pdf_target is not None:
-                    self._img_pdf_files.append(Path(out))
-
             if err or not steps:
                 st.phase, st.status, st.tip = "failed", "参数有误", err or "无法构造命令"
                 self._img_fail += 1
@@ -4157,9 +4156,7 @@ class MainWindow(QMainWindow):
         self._img_index = 0
         self._set_running(False)
         self._img_refresh_count()
-        if self._img_pdf_target is not None:
-            self._img_bind_pdf(secs)
-        elif self._img_ok or self._img_fail:
+        if self._img_ok or self._img_fail:
             tail = f" · 失败 {self._img_fail}" if self._img_fail else ""
             self.current_label.setText(f"完成 {self._img_ok} 张{tail}")
             # 压缩一张图往往不到 1 秒，写「用时 0 秒」看着像没干活
@@ -4170,39 +4167,6 @@ class MainWindow(QMainWindow):
             self.current_label.setText("就绪")
             self.stats_label.setText("")
         self._sync_tray()
-
-    def _img_bind_pdf(self, secs: float) -> None:
-        """处理完的中间图装订成一个 PDF，然后清掉临时目录。"""
-        target = self._img_pdf_target
-        files = [p for p in self._img_pdf_files if p.exists()]
-        tmp = self._img_pdf_tmp
-        self._img_pdf_target = None
-        self._img_pdf_files = []
-        self._img_pdf_tmp = None
-        try:
-            if target is None:
-                return
-            if not files:
-                self.current_label.setText("没有可装订的图片")
-                self.stats_label.setText("PDF 未生成")
-                return
-            q = self.img_quality_slider.value() if self.img_tab == 0 else 85
-            merge_images_to_pdf(files, target, quality=q)
-            tail = f" · 失败 {self._img_fail}" if self._img_fail else ""
-            self.current_label.setText(
-                f"已合成 PDF：{target.name}（{len(files)} 页）{tail}"
-            )
-            self.stats_label.setText(
-                f"{target} · 用时 {'<1 秒' if secs < 1 else f'{secs:.0f} 秒'}"
-            )
-            if not self.isVisible() and self.tray:
-                self.tray.notify("PDF 已合成", f"{target.name}（{len(files)} 页）")
-        except Exception as exc:
-            self.current_label.setText("PDF 装订失败")
-            self.stats_label.setText(str(exc))
-        finally:
-            if tmp is not None:
-                shutil.rmtree(tmp, ignore_errors=True)
 
     # ========================================================== 音频工具
     # 抽取音频 / 删除音轨：都是批量任务，和压制共用同一个执行器串行跑

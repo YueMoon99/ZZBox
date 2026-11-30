@@ -15,12 +15,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "ZZBox"
 STAGE = ROOT / "_stage"
-# 输出目录。默认放到仓库上一级（D:\...\gpu-video-encoder\zz box 0.7.0），
+# 输出目录。默认放到源码目录上一级（D:\...\ZZ Box\zz box 0.7.1），
 # 也可以命令行覆盖：python build.py "D:\some\where\ZZBox"
 DIST = Path(
     (sys.argv[1] if len(sys.argv) > 1 else "")
     or os.environ.get("ZZBOX_DIST")
-    or (ROOT.parents[1] / "zz box 0.7.0")
+    or (ROOT.parent / "zz box 0.7.1")
 )
 BUILD = ROOT / "build"
 ICON = ROOT / "assets" / "icon.ico"

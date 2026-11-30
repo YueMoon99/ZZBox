@@ -634,6 +634,7 @@ STRINGS: dict[str, str] = {
     "位置无效": "Invalid location",
     "这个文件夹无法创建：\n{}": "This folder can't be created:\n{}",
     "输出到：{}\\{}": "Output to: {}\\{}",
+    "输出到：{}\\{}（格式按面板所选）": "Output to: {}\\{} (format follows the panel)",
     "{} 等 {} 个文件": "{} and {} more files",
     "文件": "file",
     "MP4 视频 (*.mp4)": "MP4 video (*.mp4)",

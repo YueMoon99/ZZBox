@@ -5,8 +5,8 @@
 `ZZbox output.年.月.日.时.分` 文件夹；不勾就直接输出到所选目录。
 
 三个工作台共用一个对话框，只是「保存类型」下拉的内容不同：
-  · 视频 → mp4 / mkv / mov
-  · 图片 → png / jpg / webp / PDF（全部合成一个）
+  · 视频 → 按当前编码器裁（H.264 / HEVC：MP4 / MOV / MKV；AV1：MP4 / MKV）
+  · 图片 → 没有这一项。格式在面板上已经选过了，导出只决定落点
   · PDF  → 合并为 1 个 / 按来源分别导出 / 每页一张 PNG / 每页一张 JPG
 """
 
@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from app.core.encoder import containers_for
 from app.ui import style
 
 # 各工作台的保存类型下拉：(key, 显示文字)
@@ -40,12 +41,7 @@ EXPORT_FORMATS: dict[str, list[tuple[str, str]]] = {
         ("mkv", "MKV 视频 (*.mkv)"),
         ("mov", "MOV 视频 (*.mov)"),
     ],
-    "image": [
-        ("png", "PNG 图片 (*.png)"),
-        ("jpg", "JPG 图片 (*.jpg)"),
-        ("webp", "WebP 图片 (*.webp)"),
-        ("pdf", "PDF（全部合成一个）"),
-    ],
+    "image": [],   # 图片不在这里选格式：面板上选过了，导出只决定落点
     "pdf": [
         ("pdf_one", "PDF（合并为 1 个）"),
         ("pdf_many", "PDF（按来源分别导出）"),
@@ -68,6 +64,19 @@ FMT_EXT = {
 }
 
 _ILLEGAL = re.compile(r'[\\/:*?"<>|]')
+
+
+def video_formats(encoder: str) -> list[tuple[str, str]]:
+    """视频导出能选的容器：只留当前编码器封得出来的那几个。
+
+    面板上选 H.264，导出就只给 MP4 / MOV / MKV；换成 AV1，MOV 直接消失 ——
+    ffmpeg 会拿 "av1 only supported in MP4, IPMP, and AVIF" 怼回来，还是
+    在压了几分钟之后。顺序按 encoder.containers_for 给的来。
+    """
+    allow = containers_for(encoder)
+    by_key = {key: label for key, label in EXPORT_FORMATS["video"]}
+    out = [(key, by_key[key]) for key in allow if key in by_key]
+    return out or list(EXPORT_FORMATS["video"])
 
 
 def safe_name(text: str, fallback: str = "导出") -> str:
@@ -103,6 +112,7 @@ class ExportDialog(QDialog):
         default_name: str = "",
         initial_dir: str = "",
         formats: list[tuple[str, str]] | None = None,
+        show_format: bool = True,
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -139,18 +149,25 @@ class ExportDialog(QDialog):
         lay.addWidget(self.name_edit)
 
         # ---- 保存类型 ----
-        lay.addWidget(self._label("保存类型"))
         self.fmt_box = QComboBox()
-        # 容器列表可以按编码器裁剪：AV1 在 MOV 里根本封装不了（ffmpeg 直接报
+        # 容器列表按编码器裁剪：AV1 在 MOV 里根本封装不了（ffmpeg 直接报
         # "av1 only supported in MP4 and AVIF"），列出来就是给用户挖坑。
-        for key, label in formats or EXPORT_FORMATS.get(mode, EXPORT_FORMATS["video"]):
-            self.fmt_box.addItem(label, key)
-        saved = self._last_fmt.get(mode)
-        if saved:
-            idx = self.fmt_box.findData(saved)
-            if idx >= 0:
-                self.fmt_box.setCurrentIndex(idx)
-        lay.addWidget(self.fmt_box)
+        # 图片工作台没有这一栏 —— 格式在面板上选，导出只管保存到哪。
+        items = formats if formats is not None else EXPORT_FORMATS.get(mode, [])
+        self._show_format = show_format and bool(items)
+        if self._show_format:
+            lay.addWidget(self._label("保存类型"))
+            for key, label in items:
+                self.fmt_box.addItem(label, key)
+            saved = self._last_fmt.get(mode)
+            if saved:
+                idx = self.fmt_box.findData(saved)
+                if idx >= 0:
+                    self.fmt_box.setCurrentIndex(idx)
+            lay.addWidget(self.fmt_box)
+        else:
+            # 控件照样建（_refresh_hint 要用它的 key），只是不上屏
+            self.fmt_box.setVisible(False)
 
         # ---- 子文件夹开关 ----
         self.subdir_check = QCheckBox("保存至子文件夹（ZZbox output.年.月.日.时.分）")
@@ -222,7 +239,13 @@ class ExportDialog(QDialog):
             tail = f"{name}{ext} 等 {n} 个文件"
         else:
             tail = f"{name}{ext}"
-        self.hint.setText(f"输出到：{self._target_dir()}\\{tail}")
+        target = self._target_dir()
+        if self._show_format:
+            self.hint.setText(f"输出到：{target}\\{tail}")
+        else:
+            # 后缀由处理时的格式决定（面板上可能选的是「保持原样」），
+            # 这里只报目录和文件名，别假装知道扩展名
+            self.hint.setText(f"输出到：{target}\\{tail}（格式按面板所选）")
 
     def set_file_count(self, n: int) -> None:
         """多文件导出时传进来，预览文案能写「等 N 个文件」。"""
@@ -260,7 +283,8 @@ class ExportDialog(QDialog):
         )
         # 记住选择，下次打开默认就是它
         type(self)._last_dir = str(base)
-        type(self)._last_fmt[self._mode] = fmt
+        if self._show_format and fmt:
+            type(self)._last_fmt[self._mode] = fmt
         type(self)._last_subdir = self._choice.subdir
         self.accept()
 
@@ -275,6 +299,7 @@ class ExportDialog(QDialog):
         default_name: str = "",
         initial_dir: str = "",
         formats: list[tuple[str, str]] | None = None,
+        show_format: bool = True,
     ) -> ExportChoice | None:
         dlg = cls(
             parent,
@@ -283,6 +308,7 @@ class ExportDialog(QDialog):
             default_name=default_name,
             initial_dir=initial_dir,
             formats=formats,
+            show_format=show_format,
         )
         if dlg.exec() == QDialog.Accepted:
             return dlg.chosen()

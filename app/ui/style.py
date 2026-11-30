@@ -174,6 +174,55 @@ QSpinBox::up-button, QSpinBox::down-button {{
     border: none;
 }}
 
+/* 下拉框（导出对话框的「保存类型」）。不写这段就会退回系统调色板的白底，
+   而文字颜色是全局面板给的浅色 —— 白底浅字，等于什么都看不见。 */
+QComboBox {{
+    background: {BG};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 6px;
+    padding: 4px 8px;
+    min-height: 18px;
+    color: {TEXT};
+}}
+QComboBox:hover {{ border-color: #4a4a55; }}
+QComboBox:focus {{ border-color: {ACCENT}; }}
+QComboBox:disabled {{ color: #55555c; border-color: {BORDER}; }}
+QComboBox::drop-down {{
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 22px;
+    border: none;
+    background: transparent;
+}}
+/* 箭头必须给图片：Fusion 的原生箭头按调色板的深色画，落在 #1b1b1e 上
+   只剩一道几乎看不见的小横块。图片按 24×16 画、这里缩到 12×8 显示。 */
+QComboBox::down-arrow {{
+    image: __CHEVRON__;
+    width: 12px;
+    height: 8px;
+    margin-right: 7px;
+}}
+/* 展开后的列表：同样得指定，否则是白底 + 浅字 */
+QComboBox QAbstractItemView {{
+    background: {SURFACE};
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 6px;
+    color: {TEXT};
+    selection-background-color: {ACCENT};
+    selection-color: {ACCENT_TEXT};
+    outline: none;
+    padding: 4px;
+}}
+QComboBox QAbstractItemView::item {{
+    min-height: 22px;
+    padding: 2px 8px;
+    border-radius: 4px;
+}}
+QComboBox QAbstractItemView::item:selected {{
+    background: {ACCENT};
+    color: {ACCENT_TEXT};
+}}
+
 /* 队列：文件资源管理器风格的表格。表头常驻，行之间用细线分隔 */
 QTableWidget#queueTable {{
     background: transparent;
@@ -345,5 +394,22 @@ def pick_font() -> str:
     return _FONT_CACHE
 
 
+def _chevron_url() -> str:
+    """下拉箭头的图片地址（给 QSS 用）。找不到就退回 none，让系统自己画。"""
+    try:
+        from app.ui.icons import assets_dir
+
+        p = assets_dir() / "chevron_down.png"
+        if p.exists():
+            # QSS 里路径要用正斜杠；项目路径常带空格，所以要加引号
+            return f'url("{p.as_posix()}")'
+    except Exception:
+        pass
+    return "none"
+
+
 def build_qss() -> str:
-    return QSS_TEMPLATE.replace("__FONT__", pick_font())
+    return (
+        QSS_TEMPLATE.replace("__FONT__", pick_font())
+        .replace("__CHEVRON__", _chevron_url())
+    )
