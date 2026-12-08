@@ -799,4 +799,169 @@ STRINGS: dict[str, str] = {
         "Drop a PDF or images here, or click + at the top right",
     "_超分{}x": "_upscaled{}x",
     "_压缩": "_compressed",
+
+    # ------------------------------------------------------------ 实况图页
+    "实况图": "Live photo",
+    "一张照片 + 一段视频 → 手机相册里的实况照片":
+        "One photo + one clip → a Live Photo your phone can show",
+    "一张照片 + 一段视频，合成手机能识别的实况照片":
+        "Combine a photo and a clip into a Live Photo your phone recognises",
+    "生成实况图": "Create live photo",
+    "导出实况图": "Export live photo",
+    "实况图 (*.jpg)": "Live photo (*.jpg)",
+    "生成实况图 · {}": "Creating live photo · {}",
+    "已生成实况图 · {}": "Live photo created · {}",
+    "实况图已生成": "Live photo created",
+    "生成实况图中 {}%": "Creating live photo {}%",
+    "就绪 · 素材齐了": "Ready · both sources set",
+    "修复实况": "Repair",
+    "这张图后面还黏着实况视频，只是声明被抹掉了（多半是微信转过一手）。把声明写回去，视频原样搬移、画面不重编码":
+        "The motion clip is still appended to this JPEG — only its declaration was stripped, "
+        "usually by WeChat. This writes the declaration back: the clip is copied byte-for-byte "
+        "and the photo is never re-encoded",
+    "{}  ·  实况标记被抹掉了，视频已取出，重新生成即可修复":
+        "{}  ·  motion tag stripped, clip extracted — recreate to repair",
+    "主图 {}": "Still {}",
+    "该图片已存在实况视频，已自动添加进视频轨道":
+        "This photo already contains a motion clip — added to the video track",
+    "该图片已存在实况视频，已自动添加进视频轨道（替换了原来的 {}）":
+        "This photo already contains a motion clip — added to the video track "
+        "(replaced {})",
+    "图片已删除，视频轨道保留 —— 换一张图片就能直接再合成":
+        "Photo removed, video track kept — drop another photo and rebuild",
+    "这张图后面没有实况视频，没有可修复的东西":
+        "No motion clip behind this photo — nothing to repair",
+    "修复后存到": "Save repaired file",
+    "实况图 (*.jpg)": "Live photo (*.jpg)",
+    "✓ 已修好 → {}（内嵌视频 {} MB 原样搬移，画面没有重编码）":
+        "✓ Repaired → {} ({} MB clip copied as-is; the photo was not re-encoded)",
+    "修复失败：{}": "Repair failed: {}",
+    "已生成 {}  ·  发微信 / QQ 请用「文件」发送":
+        "Saved {}  ·  In WeChat / QQ send it as a File — sharing it as a photo strips the motion tag",
+    "选好图片和视频，这里显示成片构图":
+        "Add a photo and a clip to preview the framing",
+    "成片画幅 {}×{}": "Output frame {}×{}",
+    "就绪 · 还缺素材": "Ready · sources missing",
+    "素材不全": "Missing source",
+    "实况图要一张图片 + 一条视频。\n把两条轨都放上再点生成。":
+        "A live photo needs one photo and one clip.\nFill both tracks, then create.",
+    "视频读不出来": "Can't read the clip",
+    "这条视频的信息读不出来，换一个文件试试。":
+        "This clip's details can't be read. Try another file.",
+    "图片读不出来": "Can't read the photo",
+    "这张图片的信息读不出来，换一个文件试试。":
+        "This photo's details can't be read. Try another file.",
+    # ---- 两条轨道
+    "图片轨 · 实况图的主图": "Photo track · the still",
+    "视频轨 · 实况图的动态部分": "Video track · the motion",
+    "还没有图片": "No photo yet",
+    "还没有视频": "No video yet",
+    "点击这里或把图片拖进来": "Click here or drop a photo",
+    "点击这里或把视频拖进来": "Click here or drop a clip",
+    "无法读取这张图片": "Can't read this photo",
+    "无法读取这条视频": "Can't read this clip",
+    "静音": "Mute",
+    "已静音": "Muted",
+    "截取": "Trim",
+    "导出时丢掉这条视频的音轨": "Drop this clip's audio on export",
+    "选择要放进实况图的那一段（不产生中间文件）":
+        "Pick the part that goes into the live photo (no temp file)",
+    "有音轨": "audio",
+    "选择图片": "Choose a photo",
+    "选择视频": "Choose a clip",
+    # ---- 参数面板
+    "长宽比适配": "Aspect fit",
+    "视频画质": "Video quality",
+    "保持": "Keep",
+    "裁切": "Crop",
+    "黑边": "Bars",
+    "拉伸": "Stretch",
+    "几乎无损": "Near-lossless",
+    "高": "High",
+    "标准": "Standard",
+    "两者比例本来就一样，直接铺满，画面一个像素都不动":
+        "Both are already the same shape; fill the frame without touching a pixel",
+    "比例本来就一样时直接铺满，画面一个像素都不动":
+        "When the shapes match, it just fills the frame without touching a pixel",
+    "按成片比例裁掉多出来的部分，画面最满，但会切内容":
+        "Crop to the output shape: fullest frame, but content gets cut",
+    "完整保留原画面，空的地方补黑边，和电影加遮幅一样":
+        "Keep the whole frame and pad the rest with black, like a letterbox",
+    "直接拉成成片比例，会变形；只适合纯色背景或抽象图":
+        "Stretch to the output shape; it distorts, so only for flat or abstract images",
+    "比例已经一致，不需要适配": "Shapes already match; no fitting needed",
+    "输出分辨率": "Output size",
+    "宽×高，如 1440×1920": "W×H, e.g. 1440×1920",
+    "跟随图片": "Match photo",
+    "跟随视频": "Match clip",
+    "把输出分辨率改回图片本身的分辨率": "Reset the output size to the photo's own size",
+    "把输出分辨率改成视频画幅：视频不会被放大，动态部分最清楚":
+        "Use the clip's frame size: the video is never upscaled, so motion stays sharpest",
+    "成片的像素尺寸，默认是图片的分辨率。\n手动改小可以压体积；改大只会把画面放大，不会变清晰。":
+        "Pixel size of the result, defaulting to the photo's resolution.\n"
+        "Smaller saves space; larger only enlarges the picture, it won't add detail.",
+    "看不懂这个尺寸，写成 1920×1080 这样": "Can't read that size — write it like 1920×1080",
+    "图片、视频、成片都是 {}，直接铺满，画面一个像素都不动":
+        "Photo, clip and output are all {}; it just fills the frame, no pixel touched",
+    "图片 {}、视频 {}、成片 {} —— 比例不一致，保持不了；换「裁切 / 黑边 / 拉伸」之一":
+        "Photo {}, clip {}, output {} — shapes differ, Keep is unavailable; "
+        "use Crop / Bars / Stretch",
+    "CQ 16，短视频看不出压缩痕迹，体积约为「标准」的 2.4 倍":
+        "CQ 16: no visible compression on short clips, about 2.4× the Standard size",
+    "CQ 20，和源片基本看不出差别": "CQ 20: practically indistinguishable from the source",
+    "CQ 24，体积最小，适合随手发": "CQ 24: smallest files, fine for quick sharing",
+    "两条轨都放好素材后，这里显示成片规格":
+        "Fill both tracks to see the output spec",
+    "还缺 {}": "Missing {}",
+    "主图 {}×{} → {}×{}（{}） · {} · {} 帧 · {}":
+        "Still {}×{} → {}×{} ({}) · {} · {} frames · {}",
+    "保留声音": "audio on",
+    "{}_实况": "{}_live",
+    # ---- 截取窗口
+    "截取视频片段": "Trim clip",
+    "入点": "In",
+    "出点": "Out",
+    "时长": "Length",
+    "当前": "Now",
+    "入点 {}": "In {}",
+    "出点 {}": "Out {}",
+    "时长 {} · {} 帧": "Length {} · {} frames",
+    "当前 {}": "Now {}",
+    "拖把手定边界 · 点/拖时间轴看画面 · 空格播放 · ←/→ 单帧 · I/O 设为入点出点":
+        "Drag the handles for in/out · click or drag the timeline to scrub · Space plays · ←/→ steps a frame · I/O marks edges",
+    "播放": "Play",
+    "暂停": "Pause",
+    "◀ 帧": "◀ Frame",
+    "帧 ▶": "Frame ▶",
+    "循环播放选中的这一段（空格）": "Loop the selected range (Space)",
+    "上一帧（←）": "Previous frame (←)",
+    "下一帧（→）": "Next frame (→)",
+    "设为入点": "Set in",
+    "设为出点": "Set out",
+    "把当前画面定为入点（I）": "Mark the current frame as in point (I)",
+    "把当前画面定为出点（O）": "Mark the current frame as out point (O)",
+    "应用这段区间（回车）": "Apply this range (Enter)",
+    # ---- 合成时的提醒
+    "HDR 素材未能色调映射，实况图视频会偏灰":
+        "HDR could not be tone-mapped; the clip will look washed out",
+    "10bit 素材已降为 8bit 4:2:0（手机兼容需要）":
+        "10-bit source was reduced to 8-bit 4:2:0 for phone compatibility",
+    "图片与成片画幅方向不同（一横一竖），裁切会切掉大半画面，建议换素材":
+        "Photo and output frame have different orientations; cropping would drop most of it",
+    "比例不同，不能选「保持」": "Shapes differ; Keep is unavailable",
+    "拉伸会让画面变形，只适合纯色背景或抽象图":
+        "Stretching distorts the image; only for flat or abstract pictures",
+    "裁切会去掉两边一条边，主体贴边的图要留意":
+        "Cropping trims one side; watch out for subjects at the edge",
+    "主图 {}×{} 小于成片 {}×{}，会被放大后变糊":
+        "The photo {}×{} is smaller than the output {}×{} and will be upscaled",
+    "视频会被放大到 {}×{}，画质不会变好，可把分辨率改成 {}×{}":
+        "The clip would be upscaled to {}×{}; quality won't improve — "
+        "try {}×{} instead",
+    "整段 · 共 {} 帧": "Full clip · {} frames",
+    "选用 {}": "Using {}",
+    "第 {}–{} 帧 · {} 秒": "Frames {}–{} · {} s",
+    "{} → {}（{} 秒）": "{} → {} ({} s)",
+    "片段 {} 秒偏长，实况照片一般在 1.5–3 秒":
+        "{} s is long; live photos usually run 1.5–3 s",
 }

@@ -80,6 +80,14 @@ from app.core.gif import (
     make_gif_output_path,
     palette_path,
 )
+from app.core.livephoto import (
+    LiveRunner,
+    LiveSettings,
+    build_photo_cmd,
+    build_video_cmd,
+    canvas_size,
+    make_output_path as make_live_output_path,
+)
 from app.core.image import (
     IMAGE_EXT,
     ImageInfo,
@@ -112,6 +120,7 @@ from app.core.probe import EnvInfo, probe_environment, _find_tool
 from app.core.runner import EncodeRunner
 from app.ui import icons, style
 from app.ui.export_dialog import ExportChoice, ExportDialog, video_formats
+from app.ui.live_page import LivePage
 from app.ui.page_grid import PageGrid
 from app.ui.tray import Tray
 from app.ui.widgets import (
@@ -124,7 +133,7 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.7.2"
+APP_VERSION = "v0.8.1"
 
 VIDEO_EXT = {
     ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".ts", ".m4v",
@@ -238,6 +247,10 @@ class MainWindow(QMainWindow):
         # 输出命名、体积模型全是自己的一套，所以参数单独存一份。
         self.gif_settings = GifSettings()
         self._gif_run = False
+        # 实况图是第四条管线，输入固定为「一张图 + 一条视频」，两条轨各一份路径
+        self.live_settings = LiveSettings()
+        self._live_out: Path | None = None
+        self._live_run = False
         # AI 引擎与显存档位：环境探测完成前先留空，UI 上显示「检测中」
         self.engines: dict = {}
         self._ai_root: Path | None = None
@@ -323,6 +336,12 @@ class MainWindow(QMainWindow):
         self.gif_runner.progress.connect(self._on_progress)
         self.gif_runner.finished.connect(self._on_finished)
 
+        # 实况图也是两段（主图 → 视频），GifRunner 那套壳正好同构，
+        # 只是最后多一步「把两段粘成一个文件」
+        self.live_runner = LiveRunner(self)
+        self.live_runner.progress.connect(self._on_progress)
+        self.live_runner.finished.connect(self._on_live_finished)
+
         self.ai_runner = AiRunner(self)
         self.ai_runner.progress.connect(self._on_ai_progress)
         self.ai_runner.stage.connect(self._on_ai_stage)
@@ -407,6 +426,9 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._video_page())
         self.pages.addWidget(self._image_page())
         self.pages.addWidget(self._pdf_page())
+        self.live_page = LivePage()
+        self.live_page.changed.connect(self._on_live_changed)
+        self.pages.addWidget(self.live_page)
         bl.addWidget(self.pages, 1)
 
         # ---- 输出目录（两个工作台共用，切模式不丢） ----
@@ -511,8 +533,14 @@ class MainWindow(QMainWindow):
         self.btn_mode_video = QPushButton("视频处理")
         self.btn_mode_image = QPushButton("图片处理")
         self.btn_mode_pdf = QPushButton("PDF 处理")
+        self.btn_mode_live = QPushButton("实况图")
         for i, btn in enumerate(
-            (self.btn_mode_video, self.btn_mode_image, self.btn_mode_pdf)
+            (
+                self.btn_mode_video,
+                self.btn_mode_image,
+                self.btn_mode_pdf,
+                self.btn_mode_live,
+            )
         ):
             btn.setObjectName("mode")
             btn.setCheckable(True)
@@ -525,6 +553,7 @@ class MainWindow(QMainWindow):
         self.btn_mode_video.setToolTip("压缩 · 转码 · AI 超分补帧 · 音轨处理")
         self.btn_mode_image.setToolTip("批量压缩 · 格式转换 · AI 超分放大")
         self.btn_mode_pdf.setToolTip("多图合成 · 页面重排 · 拆分导出 · 压缩")
+        self.btn_mode_live.setToolTip("一张照片 + 一段视频，合成手机能识别的实况照片")
 
         self.mode_hint = QLabel("")
         self.mode_hint.setObjectName("hint")
@@ -548,6 +577,7 @@ class MainWindow(QMainWindow):
         "压缩 · 转码 · AI 超分补帧 · 音轨处理",
         "批量压缩 · 格式转换 · AI 超分放大",
         "拖入 PDF 或图片，按页排序后导出",
+        "一张照片 + 一段视频 → 手机相册里的实况照片",
     )
     _HDR_NOTE = "HDR 素材将转为 SDR"
 
@@ -573,16 +603,17 @@ class MainWindow(QMainWindow):
 
     def _refresh_mode_hint(self) -> None:
         page = getattr(self, "_page", 0)
-        base = self._MODE_HINTS[page] if page < 3 else ""
+        base = self._MODE_HINTS[page] if page < len(self._MODE_HINTS) else ""
         note = self._hdr_notice()
         self.mode_hint.setText(f"{base} · {note}" if base and note else (base or note))
 
     def _set_mode(self, mode: int) -> None:
-        """切工作台。三个队列各自记状态，互不影响。"""
+        """切工作台。四个队列各自记状态，互不影响。"""
         self._page = mode
         self.btn_mode_video.setChecked(mode == 0)
         self.btn_mode_image.setChecked(mode == 1)
         self.btn_mode_pdf.setChecked(mode == 2)
+        self.btn_mode_live.setChecked(mode == 3)
         self.pages.setCurrentIndex(mode)
         self._refresh_mode_hint()
         self.btn_extract.setVisible(mode == 0)
@@ -591,6 +622,8 @@ class MainWindow(QMainWindow):
         self._refresh_count()
         if mode == 2:
             self._pdf_refresh()
+        if mode == 3:
+            self.live_page.refresh()
         self._sync_tray()
 
     # ------------------------------------------------------------ 语言
@@ -613,6 +646,7 @@ class MainWindow(QMainWindow):
         self._img_refresh_count()
         if not self.pdf_runner.busy():
             self._pdf_refresh()
+        self.live_page.refresh()
         self._sync_tray()
 
     # ------------------------------------------------------------ 队列标题行
@@ -2399,6 +2433,13 @@ class MainWindow(QMainWindow):
         self._sync_tray()
 
     def _tray_text(self) -> tuple[str, str]:
+        if self._page == 3:
+            if self.live_runner.busy():
+                pct = self._progress_pct
+                return f"生成实况图中 {pct}%", f"{APP_TITLE} · 实况图 · {pct}%"
+            if self.live_page.has_both():
+                return "就绪 · 素材齐了", f"{APP_TITLE} · 实况图"
+            return "就绪 · 还缺素材", f"{APP_TITLE} · 实况图"
         if self._page == 2:
             n = len(self.pdf_items)
             if self.pdf_runner.busy():
@@ -2438,7 +2479,10 @@ class MainWindow(QMainWindow):
         if not self.tray:
             return
         busy = self._busy()
-        if self._page == 2:
+        if self._page == 3:
+            runnable = self.live_page.has_both()
+            ready_env = bool(self.env and self.env.ffmpeg)
+        elif self._page == 2:
             # PDF 不依赖 FFmpeg，环境没探测好也照样能导出
             runnable = bool(self.pdf_items)
             ready_env = True
@@ -3047,6 +3091,11 @@ class MainWindow(QMainWindow):
         if self._page == 2:
             if pdfs or imgs:
                 self._pdf_add_paths(pdfs + imgs)
+            return
+
+        # 实况图页有两条固定的轨，拖进来的东西按类型各自落位，多余的直接忽略
+        if self._page == 3:
+            self.live_page.add_paths(paths)
             return
 
         if vids:
@@ -3716,11 +3765,17 @@ class MainWindow(QMainWindow):
                 init = str(self.img_files[0].parent)
             elif mode == "pdf" and self.pdf_items:
                 init = str(Path(self.pdf_items[0].ref.src).parent)
+            elif mode == "live":
+                # 实况图的内嵌视频住在临时目录里，落点得看图片在哪
+                live_dir = self.live_page.default_dir()
+                if live_dir:
+                    init = str(live_dir)
         titles = {
             "video": "导出视频",
             "gif": "导出 GIF",
             "image": "导出图片",
             "pdf": "导出 PDF",
+            "live": "导出实况图",
         }
         formats = None
         if mode == "video":
@@ -3731,6 +3786,9 @@ class MainWindow(QMainWindow):
         elif mode == "gif":
             # GIF 没有第二个可选容器，保存类型这一栏不出现（和图片同一个道理）
             formats = [("gif", "GIF 动图 (*.gif)")]
+        elif mode == "live":
+            # 实况图只可能是 .jpg（主图必须是 JPEG），这一栏没有意义
+            formats = [("jpg", "实况图 (*.jpg)")]
         choice = ExportDialog.get_choice(
             self,
             title=titles.get(mode, "导出"),
@@ -3738,8 +3796,9 @@ class MainWindow(QMainWindow):
             default_name=default_name,
             initial_dir=init,
             formats=formats,
-            # 图片的格式在面板上选过了，导出只决定落点，不再让人重复选一遍
-            show_format=mode not in ("image", "gif"),
+            # 图片 / GIF / 实况图的格式在面板上定死了，导出只决定落点，
+            # 不再让人重复选一遍
+            show_format=mode not in ("image", "gif", "live"),
         )
         if choice is None:
             return None
@@ -3778,10 +3837,14 @@ class MainWindow(QMainWindow):
             or self.ai_runner.busy()
             or self.img_runner.busy()
             or self.pdf_runner.busy()
+            or self.live_runner.busy()
         )
 
     def _update_start_text(self) -> None:
         """开始按钮的文案要说清「这一下会做什么」，别让用户猜。"""
+        if self._page == 3:
+            self.btn_start.setText("生成实况图")
+            return
         if self._page == 2:
             self.btn_start.setText("导出")
             return
@@ -3843,8 +3906,11 @@ class MainWindow(QMainWindow):
         self.btn_mode_video.setEnabled(not running)
         self.btn_mode_image.setEnabled(not running)
         self.btn_mode_pdf.setEnabled(not running)
+        self.btn_mode_live.setEnabled(not running)
         self.img_btn_retry.setEnabled(not running and bool(self._img_selected_rows()))
         self.img_btn_del.setEnabled(not running and bool(self._img_selected_rows()))
+        # 实况图的两条轨、四颗胶囊由页面自己管，免得这份清单越拉越长
+        self.live_page.set_running(running)
         self._sync_tray()
 
     def _set_progress(self, pct: int) -> None:
@@ -3899,6 +3965,9 @@ class MainWindow(QMainWindow):
             self._set_stage_marks(bounds)
 
     def _start(self) -> None:
+        if self._page == 3:
+            self._start_live()
+            return
         if self._page == 2:
             self._pdf_export()
             return
@@ -4029,6 +4098,110 @@ class MainWindow(QMainWindow):
         self._set_progress(0)
         self._run_next()
 
+    # ========================================================== 实况图
+    def _on_live_changed(self) -> None:
+        """轨道的增删改会改变「能不能生成」，托盘与按钮跟着重算。"""
+        self._update_start_text()
+        self._sync_tray()
+
+    def _start_live(self) -> None:
+        """实况图入口：两条素材都到位、落点选完，就直接出片。
+
+        没有「待处理列表」这一层 —— 一次只做一张，所以不进循环，也不排队。
+        """
+        if self._busy():
+            return
+        lp = self.live_page
+        if not lp.has_both():
+            QMessageBox.information(
+                self,
+                "素材不全",
+                "实况图要一张图片 + 一条视频。\n把两条轨都放上再点生成。",
+            )
+            return
+        if not self.env or not self.env.ffmpeg:
+            QMessageBox.information(
+                self, "正在检测环境", "还在确认 ffmpeg，稍等一两秒再开始。"
+            )
+            return
+        media, info = lp.video_info, lp.photo_info
+        if not (media and media.ok):
+            QMessageBox.warning(
+                self, "视频读不出来", "这条视频的信息读不出来，换一个文件试试。"
+            )
+            return
+        if not (info and info.ok):
+            QMessageBox.warning(
+                self, "图片读不出来", "这张图片的信息读不出来，换一个文件试试。"
+            )
+            return
+
+        s = lp.settings_now()
+        video = lp.video
+        stem = lp.default_stem()
+        choice = self._ask_export(
+            "live", default_name=f"{stem}_实况" if stem else "", count=1
+        )
+        if choice is None:
+            return
+        s.output_dir = str(choice.out_dir)
+        self._single_out_name = self._single_name(choice, 1)
+        self.live_settings = s
+
+        vw, vh = canvas_size(media, s)
+        photo_cmd, photo_tmp = build_photo_cmd(
+            lp.photo, vw, vh, s.fit, self.env.ffmpeg
+        )
+        enc = self.env.encoder("h264")
+        # 实况图的视频轨只能是 H.264；没有 NVENC 就退回 x264，别让老卡完全没路走
+        video_cmd, video_tmp, warns = build_video_cmd(
+            media,
+            s,
+            self.env.ffmpeg,
+            nvenc=bool(enc and enc.available),
+            caps=self._caps("h264"),
+        )
+        target = make_live_output_path(video, s)
+        target = self._named_output(target)
+
+        _, dur = s.trim_seconds(media)
+        self._live_out = target
+        self._stopping = False
+        self._set_running(True)
+        self._set_progress(0)
+        self.current_label.setText(f"生成实况图 · {target.name}")
+        # 降级说明（HDR 转 SDR、10bit 降 8bit）先说，别等出片才发现颜色变了
+        self.stats_label.setText(warns[0] if warns else "")
+        self.live_runner.start(
+            photo_cmd,
+            video_cmd,
+            dur,
+            photo_out=photo_tmp,
+            video_out=video_tmp,
+            target=target,
+        )
+
+    def _on_live_finished(self, ok: bool, msg: str) -> None:
+        self._set_running(False)
+        self._set_progress(100 if ok else self._progress_pct)
+        target = self._live_out
+        if ok:
+            size = human_size(target.stat().st_size) if target and target.exists() else ""
+            self.current_label.setText(f"已生成实况图 · {target.name if target else ''}")
+            self.stats_label.setText(size)
+            self.live_page.mark_done(target)
+            if not self.isVisible() and self.tray:
+                self.tray.notify(
+                    "实况图已生成", f"{target.name} · {size}" if target else size
+                )
+        else:
+            self.current_label.setText("已停止" if self._stopping else "生成失败")
+            self.stats_label.setText(msg)
+            if not self._stopping and msg:
+                QMessageBox.warning(self, "生成失败", msg)
+        self._stopping = False
+        self._sync_tray()
+
     def _next_runnable(self) -> int | None:
         """从游标处找下一个该压的：跳过已锁定、已完成、已失败的。"""
         for i in range(self._cursor, len(self.files)):
@@ -4124,6 +4297,14 @@ class MainWindow(QMainWindow):
         )
 
     def _on_progress(self, pct: int, speed: float, remaining: str) -> None:
+        if self.live_runner.busy():
+            # 实况图不挂在任何一行队列上，进度只更新下面那条条与状态文字
+            self._set_progress(pct)
+            speed_txt = f"{speed:.1f}×" if speed else ""
+            self.stats_label.setText(
+                "　".join(x for x in (f"{pct}%", speed_txt, remaining) if x)
+            )
+            return
         if self._mode != "encode":
             self._set_progress(pct)
             self.stats_label.setText(f"{self.TOOL_PROGRESS[self._mode]} {pct}%")
@@ -4198,6 +4379,9 @@ class MainWindow(QMainWindow):
         self._stopping = True
         if self.pdf_runner.busy():
             self.pdf_runner.cancel()
+            self.current_label.setText("正在停止…")
+        elif self.live_runner.busy():
+            self.live_runner.cancel()
             self.current_label.setText("正在停止…")
         elif self.runner.busy():
             self.runner.cancel()

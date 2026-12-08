@@ -15,18 +15,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "ZZBox"
 STAGE = ROOT / "_stage"
-# 输出目录。默认放到源码目录上一级（D:\...\ZZ Box\zz box 0.7.2），
+# 输出目录。默认放到源码目录上一级（D:\...\ZZ Box\zz box 0.8.1），
 # 也可以命令行覆盖：python build.py "D:\some\where\ZZBox"
 DIST = Path(
     (sys.argv[1] if len(sys.argv) > 1 else "")
     or os.environ.get("ZZBOX_DIST")
-    or (ROOT.parent / "zz box 0.7.2")
+    or (ROOT.parent / "zz box 0.8.1")
 )
 BUILD = ROOT / "build"
 ICON = ROOT / "assets" / "icon.ico"
 ASSETS = ROOT / "assets"
 
-# 只用到 QtCore/QtGui/QtWidgets，其余 Qt 模块全部排除，减小体积、减少出错面
+# 只用到 QtCore/QtGui/QtWidgets，其余 Qt 模块全部排除，减小体积、减少出错面。
+# 例外：QtMultimedia —— 实况图的悬停预览与截取窗口要真播视频，它不能用
+# ffmpeg 命令行代替（每帧起一个进程放不出 25fps）。QtNetwork 一并放开，
+# 因为 Qt6Multimedia 的多媒体后端在 Windows 上会连带加载它。
 EXCLUDES = [
     "PySide6.QtWebEngineCore",
     "PySide6.QtWebEngineWidgets",
@@ -45,8 +48,6 @@ EXCLUDES = [
     "PySide6.QtCharts",
     "PySide6.QtDataVisualization",
     "PySide6.QtGraphs",
-    "PySide6.QtMultimedia",
-    "PySide6.QtMultimediaWidgets",
     "PySide6.QtBluetooth",
     "PySide6.QtPositioning",
     "PySide6.QtSerialPort",
@@ -69,12 +70,22 @@ EXCLUDES = [
     "PySide6.QtUiTools",
     "PySide6.QtWebSockets",
     "PySide6.QtXml",
-    "PySide6.QtNetwork",
     "tkinter",
     "unittest",
     "pydoc_data",
     "test",
 ]
+
+# Qt 的多媒体后端自带一份 FFmpeg（Qt 6.8 起是独立 dll）。这几个文件不是
+# Python 包的一部分，PyInstaller 的 import 分析看不见它们 —— 不显式带上，
+# 打包后 QMediaPlayer 会一声不响地加载失败，实况图预览直接黑屏。
+_FFMPEG_DLLS = (
+    "avcodec-*.dll",
+    "avformat-*.dll",
+    "avutil-*.dll",
+    "swscale-*.dll",
+    "swresample-*.dll",
+)
 
 
 def _park(path: Path) -> Path:
@@ -126,6 +137,16 @@ def main() -> int:
         cmd += ["--version-file", str(ver)]
     # 运行时用的多尺寸 PNG，打进 _internal/assets，托盘和 Alt-Tab 才不会发虚
     cmd += ["--add-data", f"{ASSETS}{os.pathsep}assets"]
+    # Qt 多媒体后端的 FFmpeg dll（见文件头 _FFMPEG_DLLS 的说明）
+    try:
+        import PySide6
+
+        side = Path(PySide6.__file__).parent
+        for pattern in _FFMPEG_DLLS:
+            for dll in side.glob(pattern):
+                cmd += ["--add-binary", f"{dll}{os.pathsep}."]
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [警告] 没能收录 Qt 多媒体的 FFmpeg dll：{exc}")
     # pypdfium2 的 pdfium.dll 是数据文件而不是扩展模块，PyInstaller 的
     # import 分析看不见它。不显式收集的话，源码跑得好好的，打包后
     # 一点 PDF 就报 "cannot load library pdfium.dll"

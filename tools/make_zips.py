@@ -10,14 +10,15 @@ zip 内顶层目录统一为 ZZBox v<版本>/，解压即用，不会散一地�
 
 from __future__ import annotations
 
+import os
 import shutil
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.2"
+VERSION = "0.8.1"
 SRC_DIR = f"ZZBox v{VERSION}"              # zip 里的顶层目录名，解压不散一地
-SRC = ROOT.parent / "zz box 0.7.2"         # 打包产物实际位置（与 build.py 默认输出一致）
+SRC = ROOT.parent / f"zz box {VERSION}"   # 打包产物实际位置（与 build.py 默认输出一致）
 STAGE = ROOT / "_stage" / "zip"
 # lite 包剔除的二进制：只有这两个是 GPL，AI 引擎（ncnn）是 BSD
 DROP_IN_LITE = ("bin/ffmpeg.exe", "bin/ffprobe.exe")
@@ -44,10 +45,10 @@ def main() -> int:
     n = _zip(SRC, SRC_DIR, full)
     print(f"  完成 {full.name}  {full.stat().st_size / 1048576:.0f} MB  {n} 个文件")
 
-    # lite：先复制一份到 _stage，再从副本里剔掉 GPL 二进制，源目录不动
-    lite_root = STAGE / SRC_DIR
-    if lite_root.exists():
-        shutil.rmtree(lite_root)
+    # lite：先复制一份到 _stage，再从副本里剔掉 GPL 二进制，源目录不动。
+    # 副本目录名带上进程号：上一次被打断时留下的残骸（几百个文件）删起来
+    # 又慢又容易被安全软件拦，不如换一个新目录，别在半路卡住。
+    lite_root = STAGE / f"{SRC_DIR}-lite-{os.getpid()}"
     shutil.copytree(SRC, lite_root)
     for rel in DROP_IN_LITE:
         target = lite_root / rel
@@ -59,7 +60,7 @@ def main() -> int:
     n = _zip(lite_root, SRC_DIR, lite)
     print(f"  完成 {lite.name}  {lite.stat().st_size / 1048576:.0f} MB  {n} 个文件")
 
-    shutil.rmtree(lite_root)
+    shutil.rmtree(lite_root, ignore_errors=True)
     return 0
 
 

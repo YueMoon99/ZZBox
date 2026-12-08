@@ -158,10 +158,12 @@ class ExportDialog(QDialog):
         # 图片工作台没有这一栏 —— 格式在面板上选，导出只管保存到哪。
         items = formats if formats is not None else EXPORT_FORMATS.get(mode, [])
         self._show_format = show_format and bool(items)
+        # 不管上不上屏都先把条目填进控件：不上屏时 currentData() 仍要能取到，
+        # 否则导出结果的 fmt 是空串，文件名就丢了扩展名。
+        for key, label in items:
+            self.fmt_box.addItem(label, key)
         if self._show_format:
             lay.addWidget(self._label("保存类型"))
-            for key, label in items:
-                self.fmt_box.addItem(label, key)
             saved = self._last_fmt.get(mode)
             if saved:
                 idx = self.fmt_box.findData(saved)
@@ -169,7 +171,6 @@ class ExportDialog(QDialog):
                     self.fmt_box.setCurrentIndex(idx)
             lay.addWidget(self.fmt_box)
         else:
-            # 控件照样建（_refresh_hint 要用它的 key），只是不上屏
             self.fmt_box.setVisible(False)
 
         # ---- 子文件夹开关 ----
@@ -234,8 +235,10 @@ class ExportDialog(QDialog):
         return base
 
     def _refresh_hint(self) -> None:
-        # GIF 页没有下拉框，扩展名固定是 .gif，从 mode 兜一下
-        key = self.fmt_box.currentData() or ("gif" if self._mode == "gif" else "")
+        # GIF / 实况图没有下拉框，扩展名固定，从 mode 兜一下
+        key = self.fmt_box.currentData() or (
+            "gif" if self._mode == "gif" else ("jpg" if self._mode == "live" else "")
+        )
         ext = FMT_EXT.get(key, "")
         name = safe_name(self.name_edit.text()) or self._default_name or "文件"
         n = max(1, int(getattr(self, "_file_count", 1) or 1))
@@ -244,7 +247,7 @@ class ExportDialog(QDialog):
         else:
             tail = f"{name}{ext}"
         target = self._target_dir()
-        if self._show_format or self._mode == "gif":
+        if self._show_format or self._mode in ("gif", "live"):
             self.hint.setText(f"输出到：{target}\\{tail}")
         else:
             # 后缀由处理时的格式决定（面板上可能选的是「保持原样」），

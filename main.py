@@ -312,6 +312,106 @@ def _selftest() -> int:
             say(f"FAIL PDF 管线异常：{type(exc).__name__}: {exc}")
             ok = False
 
+    # ---- 实况图：图片 + 视频 → 单个 JPEG，再把内嵌的 mp4 取回来解一遍
+    # 这一步专门防「XMP 长度算错」这类只能在手机上报错的坑：在这里读回来，
+    # 长度对不上、内嵌流解不开，都会当场暴露。
+    from app.core.livephoto import (  # noqa: PLC0415
+        LiveSettings,
+        build_motion_photo,
+        build_photo_cmd,
+        build_video_cmd,
+        extract_video,
+        read_motion_photo,
+        video_frame_size,
+    )
+
+    if src.exists() and pic.exists():
+        try:
+            lm = probe_media(src)
+            lwork = work
+            lp_photo = lwork / "live_photo.jpg"
+            lp_video = lwork / "live_video.mp4"
+            lp_out = lwork / "live_out.jpg"
+            vw, vh = video_frame_size(lm)
+            ls = LiveSettings(
+                fit="crop",
+                quality="lossless",
+                mute=False,
+                end_frame=int(round(min(2.0, lm.duration) * (lm.fps or 25))),
+            )
+            pcmd, _ = build_photo_cmd(pic, vw, vh, "crop", env.ffmpeg, lp_photo)
+            vcmd, _, _ = build_video_cmd(lm, ls, env.ffmpeg, lp_video)
+            rc1 = subprocess.run(pcmd, capture_output=True).returncode
+            rc2 = subprocess.run(vcmd, capture_output=True).returncode
+            if rc1 != 0 or rc2 != 0:
+                say(f"FAIL 实况图素材生成失败 rc={rc1}/{rc2}")
+                ok = False
+            else:
+                build_motion_photo(lp_photo, lp_video, lp_out)
+                st_info = read_motion_photo(lp_out)
+                if not st_info.get("ok"):
+                    say(f"FAIL 实况图结构不符：{st_info}")
+                    ok = False
+                else:
+                    inner = extract_video(
+                        lp_out, lwork / "live_inner.mp4", st_info["primary_len"]
+                    )
+                    probe = subprocess.run(
+                        [env.ffprobe, "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "stream=codec_name,width,height",
+                         "-of", "csv=p=0", str(inner)],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )  # fmt: skip
+                    codec = (probe.stdout or "").strip().split(",")[0]
+                    if probe.returncode != 0 or codec != "h264":
+                        say(f"FAIL 实况图内嵌视频不可解：{probe.stdout.strip()!r} {probe.stderr[-200:]}")
+                        ok = False
+                    else:
+                        say(
+                            f"PASS 实况图合成 {st_info['primary_len']} + "
+                            f"{st_info['video_len']} 字节（{st_info['primary_len'] + st_info['video_len']}），"
+                            f"内嵌流 {codec}"
+                        )
+        except Exception as exc:  # noqa: BLE001
+            say(f"FAIL 实况图管线异常：{type(exc).__name__}: {exc}")
+            ok = False
+
+    # ---- Qt 多媒体：实况图的悬停预览与截取窗口靠它播视频
+    # 它的后端是 Qt 自带的一份 FFmpeg（av*.dll + ffmpegmediaplugin.dll），
+    # PyInstaller 的 import 分析看不见，漏了不会报错，只会让预览一片黑。
+    try:
+        from PySide6.QtCore import QEventLoop, QTimer, QUrl  # noqa: PLC0415
+        from PySide6.QtMultimedia import QMediaPlayer  # noqa: PLC0415
+        from PySide6.QtWidgets import QApplication  # noqa: PLC0415
+
+        qapp = QApplication.instance() or QApplication(sys.argv)
+        player = QMediaPlayer()
+        loop = QEventLoop()
+        player.mediaStatusChanged.connect(
+            lambda st: loop.quit()
+            if st in (QMediaPlayer.LoadedMedia, QMediaPlayer.InvalidMedia)
+            else None
+        )
+        player.setSource(QUrl.fromLocalFile(str(src)))
+        QTimer.singleShot(4000, loop.quit)
+        loop.exec()
+        dur = player.duration()
+        if dur > 0:
+            say(f"PASS Qt 多媒体后端可用，读到测试片长 {dur / 1000:.1f}s")
+        else:
+            say(f"FAIL Qt 多媒体后端读不到视频（error={player.error()} {player.errorString()}）")
+            ok = False
+        player.setSource(QUrl())
+        del qapp
+    except ImportError as exc:
+        say(f"FAIL QtMultimedia 未打包：{exc}")
+        ok = False
+    except Exception as exc:  # noqa: BLE001
+        say(f"SKIP Qt 多媒体（无界面环境）：{type(exc).__name__}: {exc}")
+
     say(f"total {time.time() - t0:.1f}s")
     say("RESULT = " + ("PASS" if ok else "FAIL"))
     (ROOT / "logs" / "selftest.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -13,7 +13,7 @@
 把文件拖进来，点一下。视频交给显卡压小、抽音轨、超分补帧；图片批量改格式、压体积、放大两到四倍；  
 PDF 一格一页地重排、合并、拆页，压缩只换图片不动文字。
 
-![Release](https://img.shields.io/badge/release-v0.7.2-2f6fed)
+![Release](https://img.shields.io/badge/release-v0.8.1-2f6fed)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 
@@ -259,6 +259,52 @@ GIF 没有帧间预测，只有逐帧 LZW。而为了不让渐变出现色带，
 
 ---
 
+## 实况图
+
+一张照片 + 一段视频 → 手机相册里的「实况照片」。成品是**单个 `.jpg`**：视频字节追加在
+JPEG 的 EOI 之后，再在 JPEG 的 XMP 里写明「后面那段 mp4 有多长」。安卓原生相册、
+Google 相册、微信/QQ 的实况照片都按这个格式（Motion Photo）解析。
+
+| 项目 | 说明 |
+|---|---|
+| 两条轨 | 图片轨放主图、视频轨放动态部分。拖进来按类型自动落位，各只留一件，再拖就是替换 |
+| 只换图不换动态 | 删掉图片轨**不会**连带删掉视频轨 —— 视频留着，拖一张新图片进来就能重新合成。想把视频也清掉，单独点视频轨的「删除」 |
+| 实况图直接拖进来 | 拖进来的图本身就是实况图（不管标记完好还是被微信抹掉）时，里面的视频会被**自动取出来放进视频轨**，气泡提示一句就完事 —— 不用再去找那段视频。文件落在系统临时目录，导出仍默认存到原图旁边 |
+| 尺寸各报各的 | 图片轨报**主图自己的字节数**，视频轨报视频的字节数，加起来才是资源管理器里那个大小。两条轨分开算，删哪条、换哪条一眼就明白 |
+| 悬停预览 | 鼠标停在轨道**左半边**（缩略图和文件名那一块）弹气泡：视频直接播（默认有声），**截过就只播选中的那一段**；图片放大看。右半边留给按钮，不弹；**鼠标一离开就收起** |
+| 截取 | 独立窗口，拖入点出点、逐帧预览。点轨道跳画面、抓住白色播放头拖动可以边走边看；拖蓝色把手时预览跟着把手那一帧走，松手回到播放头。只记帧号，**不产生中间文件**，导出时才编码 |
+| 长宽比适配 | 以成片画幅为基准调主图：保持 / 裁切 / 黑边 / 拉伸。图片、视频、成片三者比例完全相同时只留「保持」，其余三个灰掉；不等时「保持」灰掉，自动落到「裁切」 |
+| 输出分辨率 | 成片的像素尺寸，默认是图片的分辨率，可手输（`1920×1080` / `1920x1080` 都认），也可一键「跟随图片 / 跟随视频」。改掉比例会重新启用适配选项 |
+| 构图预览 | 两条轨下面那张图就是成片的样子：切掉的边、补出的黑边、拉变形多少，选参数之前就能看见 |
+| 视频画质 | CQ 16 / 20 / 24。默认几乎无损 —— 实况照片只有几秒，体积本来就不敏感 |
+| 音轨 | 视频轨旁的「静音」按钮决定成片带不带声音 |
+
+截取不改分辨率、帧率与画幅，视频固定重编码成 H.264 + `yuv420p` 4:2:0（手机硬解最稳）；
+10bit / HDR 素材会降到 8bit SDR，降级原因写在面板的黄字上。
+
+**兼容性要说清楚**：输出是单文件 Motion Photo。iOS 的「照片」App 要求 JPEG 与 MOV 两个
+文件用 asset identifier 配对，不认这种单文件包装 —— 这是格式边界，不是没做到。要给
+iPhone 用，得先用第三方工具（Motion Photo → Live Photo）转一次，转出来才是 iOS 认的两个
+文件。别指望微信帮你转：它连标记都会抹掉，下一节就是这件事。
+
+### 用微信传会丢实况？会自动认出来，也能修
+
+微信（QQ、部分网盘转存同理）的**图片通道**会重写 JPEG 头：把声明实况的那段 XMP 扔掉。
+但像素数据不动、EOI 后面黏着的视频也一个字节不动，所以**文件大小几乎不变**（只少 1 KB
+上下，六七 MB 的图显示到小数点后两位完全看不出来），相册却因为读不到 `GCamera:MotionPhoto`
+把它当普通照片 —— 这就是「尺寸一点没变，实况没了」的全部原因。视频没丢，丢的是那张标签。
+
+| 怎么做 | 怎么用 |
+|---|---|
+| **事前避开** | 在微信 / QQ 里用**「文件」**发送（不是「图片」），字节原样传输。打包成 zip 再发也一样 |
+| **事后修好** | 把被剥过标记的图拖进图片轨 —— 软件认出「视频还在、只是声明没了」，顺手把视频取出来放进视频轨，并在图片轨上多出**「修复实况」**按钮。点一下把声明写回去：视频原样搬移、主图不重编码，画质与原片完全一致。不想修也行，直接点「生成实况图」就是重做一个带标记的 |
+
+修复不产出新视频、不重新编码，只在主图里补一段约 1.2 KB 的 XMP，所以文件大小会回到和
+原片一模一样。如果视频已经被真正删掉（重新压缩过的图就是这种），软件会直说「没有可修复
+的东西」，不会假装修好了。
+
+---
+
 ## 图片处理
 
 ### 批量压缩
@@ -382,19 +428,20 @@ PDF 工作台的队列换了形态：**一格是一页，不是一个文件**。
 
 ---
 
-## 三个工作台怎么切
+## 四个工作台怎么切
 
-顶部的「视频处理 / 图片处理 / PDF 处理」就是分界。三边的队列、参数、状态**完全独立**：
+顶部的「视频处理 / 图片处理 / PDF 处理 / 实况图」就是分界。四边的队列、参数、状态**完全独立**：
 
 - 拖视频进来 → 进视频队列；拖图片进来 → 进图片队列；拖 PDF 进来 → 自动切到 PDF 工作台
 - 站在 PDF 工作台时，拖进去的东西一律进 PDF 队列（连图片也是）—— 你已经在这个页面上了，再把图片塞进图片工作台等于让你自己再找一遍
 - 「输出到」三个工作台共用，切过去不用重填
-- 进度条、取消、开始按钮共用一套 —— 前三者都吃 GPU，同一时刻只跑一件，串行更稳
+- 进度条、取消、开始按钮共用一套 —— 前三个都吃 GPU，同一时刻只跑一件，串行更稳
+- 实况图工作台是「一张图 + 一条视频」的双轨，不是批量队列；它的开始按钮叫「生成实况图」
 - 视频页签里的操作（抽取音频 / 删除音轨）只在视频工作台出现
 
 ## 中英切换
 
-模式条（「视频处理 / 图片处理 / PDF 处理」那一行）的**最右侧**有一个语言按钮：
+模式条（「视频处理 / 图片处理 / PDF 处理 / 实况图」那一行）的**最右侧**有一个语言按钮：
 
 - 中文界面下它写着 `Switch to English`，点一下整套界面切成英文
 - 英文界面下它写着 `切换至中文`，点一下切回中文
@@ -510,13 +557,13 @@ python tools/check_color.py 源.mp4 输出.mp4
 python build.py
 ```
 
-产物落在仓库上一级的 `zz box 0.7.2\`，里面是完整可运行目录（PyInstaller onedir 模式，比 onefile启动快得多），`bin\` 下的 FFmpeg 与 AI 引擎会一并带上。想换位置就传一个路径：  
+产物落在仓库上一级的 `zz box 0.8.2\`，里面是完整可运行目录（PyInstaller onedir 模式，比 onefile启动快得多），`bin\` 下的 FFmpeg 与 AI 引擎会一并带上。想换位置就传一个路径：  
 `python build.py "D:\some\where\ZZBox"`。
 
 打完必须验一遍：
 
 ```bash
-"zz box 0.7.2\ZZBox.exe" --selftest --quiet
+"zz box 0.8.2\ZZBox.exe" --selftest --quiet
 ```
 
 结果写在同目录的 `logs\selftest.txt`，最后一行是 `RESULT = PASS`。它会真跑一段转码、一次图片压缩、一次图片超分，还有 PDF 合成与 PDF 图片压缩 —— 后者专门用来验证 `pypdf` 和 `pdfium.dll` 有没有被PyInstaller 漏收。
@@ -529,7 +576,7 @@ python build.py
 
 ```
 gpu-video-encoder/
-├── zz box 0.7.2/        成品：ZZBox.exe + _internal/ + bin/（FFmpeg 与 AI 引擎）+ licenses/
+├── zz box 0.8.2/        成品：ZZBox.exe + _internal/ + bin/（FFmpeg 与 AI 引擎）+ licenses/
 └── zz box code/         纯源码，不含 bin/ 与构建产物
 ```
 
@@ -643,7 +690,7 @@ Drop files in, click once. Video goes to the GPU to shrink, extract audio, upsca
 images get converted, shrunk and upscaled two to four times in batches;
 PDF pages get reordered one cell at a time, merged, split — and compression swaps only the images, never the text.
 
-![Release](https://img.shields.io/badge/release-v0.7.2-2f6fed)
+![Release](https://img.shields.io/badge/release-v0.8.1-2f6fed)
 
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 
@@ -897,6 +944,53 @@ flat or line-art content.
 
 ---
 
+## Live photo
+
+One photo + one clip → a Live Photo in your phone's gallery. The result is a **single `.jpg`**:
+the video bytes are appended after the JPEG's EOI, and the JPEG's XMP declares how long that
+trailing mp4 is. Android galleries, Google Photos and WeChat/QQ's live-photo feature all read
+this format (Motion Photo).
+
+| Item | Notes |
+|---|---|
+| Two tracks | Photo track holds the still, video track holds the motion. Dropping files routes them by type; one item each, dropping again replaces |
+| Hover preview | Hovering a track pops a bubble: the clip plays (audio on by default), and **once trimmed it only plays the selected range**; photos are shown enlarged |
+| Trim | A separate window with in/out handles and frame-by-frame preview. Click the track to jump, drag the white playhead to scrub; dragging a blue handle previews the frame under it and snaps back to the playhead on release. It only records frame numbers — **no intermediate file**, encoding happens at export |
+| Aspect fit | The photo is fitted to the output frame: Keep / Crop / Bars / Stretch. When photo, clip and output all share a shape only Keep stays enabled; otherwise Keep greys out and it falls back to Crop |
+| Output size | Pixel size of the result, defaulting to the photo's resolution; type it (`1920×1080` or `1920x1080`) or hit "Match photo / Match clip". Changing the shape unlocks the fit options |
+| Framing preview | The panel under the two tracks shows the result as it will look: which edge gets cut, how thick the bars are, how much it stretches |
+| Video quality | CQ 16 / 20 / 24. Near-lossless by default — a live photo is only a few seconds, so size barely matters |
+| Audio | The Mute button on the video track decides whether the result carries sound |
+
+Trimming never changes resolution, frame rate or frame size; the clip is re-encoded to
+H.264 + `yuv420p` 4:2:0 (the safest for phone hardware decoding). 10-bit / HDR sources are
+reduced to 8-bit SDR, and the reason is shown on the panel's warning line.
+
+**Compatibility, stated plainly**: the output is a single-file Motion Photo. iOS's Photos app
+expects a JPEG and a MOV paired by asset identifier and does not read this single-file wrapper —
+that's a format boundary, not a missing feature. Getting it onto an iPhone takes a third-party
+converter (Motion Photo → Live Photo), which produces the two files iOS wants. Don't count on
+WeChat doing it for you — it strips the tag before it even gets there, as the next section shows.
+
+### Why WeChat eats the motion — and how the app catches it
+
+WeChat's **photo channel** (QQ and some cloud drives do the same) rewrites the JPEG header and
+drops the XMP block that declares the motion. The pixels are untouched, and so is the mp4 glued
+after the EOI — which is why **the file size barely changes** (a kilobyte less; at 6.62 MB you
+can't see it at two decimals) while the gallery, unable to read `GCamera:MotionPhoto`, treats it
+as an ordinary photo. Nothing was lost except the label.
+
+| Fix | How |
+|---|---|
+| **Avoid it** | In WeChat / QQ use **"Send as File"**, not "Photo". The bytes go through unchanged; zipping it first works the same way |
+| **Repair it** | Drop the stripped photo onto the photo track. The app notices the clip is still there and shows a **Repair** button. One click writes the declaration back — the clip is copied byte-for-byte and the photo is never re-encoded |
+
+Repair produces no new video and re-encodes nothing: it only adds ~1.2 KB of XMP, so the file
+ends up exactly the same size as the original. If the clip really is gone (the image was
+recompressed somewhere along the way), the app says so instead of pretending to fix it.
+
+---
+
 ## Images
 
 ### Batch compression
@@ -1021,17 +1115,18 @@ That's "images inside PDFs follow the image pipeline" applied to print artwork.
 
 ## Switching between workbenches
 
-The "Video / Images / PDF" row at the top is the dividing line. Queues, settings and state on the three sides are **completely independent**:
+The "Video / Images / PDF / Live photo" row at the top is the dividing line. Queues, settings and state on the four sides are **completely independent**:
 
 - Drop a video → video queue; drop an image → image queue; drop a PDF → jumps to the PDF workbench
 - While on the PDF workbench, anything dropped goes into the PDF queue (images included) — you're already on this page, and putting images into the image workbench would just make you hunt for them again
 - "Output to" is shared by all three; switching doesn't require retyping it
 - Progress bar, cancel and start are shared — the first three all use the GPU, so only one thing runs at a time; serial is steadier
+- The live-photo workbench is a two-track setup (one photo + one clip), not a batch queue; its start button reads "Create live photo"
 - Video-tab actions (extract audio / strip audio) only appear on the video workbench
 
 ## UI language
 
-The mode bar (the "Video / Images / PDF" row) has a language button at its **far right**:
+The mode bar (the "Video / Images / PDF / Live photo" row) has a language button at its **far right**:
 
 - In the Chinese UI it reads `Switch to English`; one click switches the whole UI to English
 - In the English UI it reads `切换至中文`; one click goes back to Chinese
@@ -1146,13 +1241,13 @@ python tools/check_color.py source.mp4 output.mp4
 python build.py
 ```
 
-The output lands in `zz box 0.7.2\` one level above the repo — a complete runnable folder (PyInstaller onedir, much faster to start than onefile), with the FFmpeg and AI engines from `bin\` carried along. To change the location, pass a path:
+The output lands in `zz box 0.8.2\` one level above the repo — a complete runnable folder (PyInstaller onedir, much faster to start than onefile), with the FFmpeg and AI engines from `bin\` carried along. To change the location, pass a path:
 `python build.py "D:\some\where\ZZBox"`.
 
 Always verify a build:
 
 ```bash
-"zz box 0.7.2\ZZBox.exe" --selftest --quiet
+"zz box 0.8.2\ZZBox.exe" --selftest --quiet
 ```
 
 The result goes to `logs\selftest.txt` in the same folder and the last line is `RESULT = PASS`. It really runs a transcode, an image compression, an image upscale, plus PDF assembly and PDF image compression — the last two exist to prove that `pypdf` and `pdfium.dll` weren't dropped by PyInstaller.
@@ -1165,7 +1260,7 @@ Two side-by-side folders when delivered:
 
 ```
 gpu-video-encoder/
-├── zz box 0.7.2/        build: ZZBox.exe + _internal/ + bin/ (FFmpeg & AI engines) + licenses/
+├── zz box 0.8.2/        build: ZZBox.exe + _internal/ + bin/ (FFmpeg & AI engines) + licenses/
 └── zz box code/         source only, no bin/ and no build artifacts
 ```
 
