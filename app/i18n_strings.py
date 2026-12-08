@@ -105,6 +105,56 @@ STRINGS: dict[str, str] = {
     "缩放、编码与音轨处理": "Scale, encode, audio",
     "AI 增强": "AI enhance",
     "超分辨率重建与 AI 补帧": "Super-resolution and frame interpolation",
+    # ------------------------------------------------------------ 转为 GIF 页
+    "转为 GIF": "To GIF",
+    "截取动图：调色板量化、抽帧与缩放":
+        "Animated GIF: palette quantization, frame rate, scale",
+    "分辨率倍率": "Scale",
+    "颜色数": "Colors",
+    "帧率": "Frame rate",
+    "保留原本": "Keep",
+    "四分之一尺寸，适合表情包；体积约为 ×1 的 1/16":
+        "Quarter size, good for reaction GIFs; about 1/16 the size of ×1",
+    "放大 2 倍不增加信息量，只是把像素拉大；GIF 体积会涨到 4 倍":
+        "2× adds no detail, it only enlarges pixels; the GIF grows about 4×",
+    "色数最省，渐变会出现明显色带，适合线条/文字类画面":
+        "Fewest colors; gradients band visibly. Best for lines and text",
+    "GIF 的满色板，画质最好，体积也最大":
+        "Full GIF palette: best quality, biggest files",
+    "GIF 规范上限 256 色，这一档按 256 输出":
+        "The GIF spec caps at 256 colors; this option outputs 256",
+    "保留源素材的观感，但 GIF 最高只能装 256 色，实际按 256 输出":
+        "Keeps the source look, but GIF holds at most 256 colors, so 256 is used",
+    "动图最常见的帧率，体积与流畅度的平衡点":
+        "The usual animated-GIF rate: the balance between size and smoothness",
+    "按源视频帧率抽帧；60fps 的素材转出来会比 10fps 大 6 倍":
+        "Sample at the source frame rate; 60 fps footage comes out 6× bigger than 10 fps",
+    "选择文件后显示 GIF 规格": "Select a file to see the GIF spec",
+    "输出 {} · {} · {}fps · {} 帧 · 约 {}":
+        "Output {} · {} · {}fps · {} frames · about {}",
+    "{} 色（GIF 上限）": "{} colors (GIF cap)",
+    "{} 色": "{} colors",
+    "体积很大，降到 ×0.5 或把帧率调低能小一个量级":
+        "Large file; ×0.5 or a lower frame rate cuts it by an order of magnitude",
+    "源片 {}，GIF 不适合长片段，建议先裁短":
+        "Source runs {}; GIF is poor for long clips — trim it first",
+    "没有可转的文件": "Nothing to convert",
+    "正在检测环境": "Checking the environment",
+    "还在确认 ffmpeg，稍等一两秒再开始。":
+        "Still verifying ffmpeg — try again in a second or two.",
+    "导出 GIF": "Export GIF",
+    "GIF 动图 (*.gif)": "GIF animation (*.gif)",
+    "转 GIF 中": "Converting to GIF",
+    "转 GIF 中 {}%": "Converting to GIF {}%",
+    "转 GIF 中 0%": "Converting to GIF 0%",
+    "已转为 GIF": "Converted to GIF",
+    "GIF 转换完成": "GIF conversion done",
+    "GIF 调色板上限 256 色，512 档按 256 输出":
+        "GIF palettes cap at 256 colors; the 512 option outputs 256",
+    "GIF 格式最高 256 色，「保留原本」按 256 输出":
+        "GIF tops out at 256 colors; Keep is output as 256",
+    "HDR 素材未能色调映射，GIF 颜色会偏暗":
+        "HDR could not be tone-mapped; the GIF will look dark",
     "编码器": "Encoder",
     "音轨": "Audio",
     "质量": "Quality",

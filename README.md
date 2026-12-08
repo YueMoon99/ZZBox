@@ -13,22 +13,15 @@
 把文件拖进来，点一下。视频交给显卡压小、抽音轨、超分补帧；图片批量改格式、压体积、放大两到四倍；  
 PDF 一格一页地重排、合并、拆页，压缩只换图片不动文字。
 
-![Release](https://img.shields.io/badge/release-v0.7.0-2f6fed)
+![Release](https://img.shields.io/badge/release-v0.7.2-2f6fed)
+
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
+
 ![Python](https://img.shields.io/badge/python-3.13-3776ab)
+
 ![License](https://img.shields.io/badge/license-MIT-3da639)
 
 </div>
-<img width="1120" height="760" alt="image" src="https://github.com/user-attachments/assets/ce431757-d54d-48d0-8542-361494a5d123" />
-
-## 💬 联系作者<br>
-由 舟午YueMoon 开发。<br>
-如果你有任何建议、遇到了 BUG，或者单纯想催更，欢迎在B站/Youtube相关视频的评论区告诉我！<br>
-博客：http://yuemoon.vip/<br>
-GitHub：@YueMoon99<br>
-B站：UID223633562<br>
-YouTube：@YueMoon99<br>
-
 
 |          视频处理         |        图片处理       |    PDF 处理    |
 | :-------------------: | :---------------: | :----------: |
@@ -76,10 +69,10 @@ YouTube：@YueMoon99<br>
 
 - **保存位置** —— 在上方输入或点「浏览…」选输出文件夹，确认后写回「输出到」
 - **文件名** —— 单文件导出（单个视频、合并出的 PDF、单张图）用它命名；批量导出时忽略，命名规则照旧
-- **保存类型** —— 按工作台变：视频是 MP4 / MKV / MOV；图片是 PNG / JPG / WebP /PDF（全部合成一个）；PDF 是 合并为 1 个 / 按来源分别导出 / 每页一张 PNG / 每页一张 JPG
+- **保存类型** —— 按工作台变：视频跟着面板上选的编码器走（H.264 / HEVC：MP4 / MOV / MKV；AV1：MP4 / MKV，MOV 封不进去）；**图片没有这一项**，落盘格式就是面板上「格式」选的；PDF 是 合并为 1 个 / 按来源分别导出 / 每页一张 PNG / 每页一张 JPG
 - **保存至子文件夹** —— 勾上后在所选目录下新建 `ZZbox output.年.月.日.时.分` 文件夹再输出，不勾就直接输出到所选目录；已经站在输出子文件夹里时不再嵌套
 
-PDF 的导出按钮不再弹「合并为 1 个 / 按来源 / PNG / JPG」选项菜单，格式一律在保存类型里选。
+PDF 的导出按钮不再弹「合并为 1 个 / 按来源 / PNG / JPG」选项菜单，格式一律在保存类型里选。要把一堆图片装订成一个 PDF，把它们拖进「PDF 处理」页再导出即可 —— 图片页的导出只负责按面板参数处理图片。
 
 队列通用操作：三个队列都支持选中后按 **Delete** 键删除；鼠标悬停时**整行**底色变化（含操作格整格）；拖动排序时落点处亮一条蓝色提示线，贯穿整行（最右边的操作格下面也不断开）。
 
@@ -98,6 +91,34 @@ PDF 的导出按钮不再弹「合并为 1 个 / 按来源 / PNG / JPG」选项�
 | AV1   | 约 75%    | RTX 40 系及以上 |
 
 全 GPU 管线（硬解 + 显存内缩放）还没做，解码这一半仍占 CPU。
+
+### HDR 素材
+
+10bit HDR（HDR10 / HLG，`yuv420p10le` + `smpte2084`）能不能直接压，取决于编码器：
+
+| 编码器 | 10bit | 说明 |
+| --- | --- | --- |
+| HEVC | 支持 | 原样保留 HDR 与色彩标签，Pascal（GTX 10 系）起可用 |
+| H.264 | 不支持 | 只有 Blackwell（RTX 50 系）能编 10bit，其余代次一律只吃 8bit |
+
+选 H.264 压 HDR 素材时，工具会自动做 HDR→SDR 色调映射（`zscale` + `tonemap=hable`），把 BT.2020/PQ 转成 BT.709 并改写色彩标签 —— 不这么做的话，播放器会拿 HDR 曲线去解释 8bit 数据，整片发灰。代价是 HDR 信息没了，队列里会标一行「HDR 素材已转为 SDR」。
+
+还有一处硬件坑：`-b_ref_mode middle`（B 帧作为参考帧）要 Turing 起才支持。Pascal / Maxwell / Volta 上写死这个参数会让 NVENC 初始化直接失败，表现就是「H.264、HEVC 都压不了」。启动时会探测一次，老卡自动退成 `-b_ref_mode 0`。
+
+### 会撞硬件边界的几种素材
+
+NVENC 不是万能的，下面这些边界在启动时都会被探测或换算，用户看不到 ffmpeg 的原始报错：
+
+| 情况 | 表现（不处理的话） | 工具怎么处理 |
+| --- | --- | --- |
+| 8K / 5K / 全景素材选 H.264 | 初始化失败，只报「Nothing was written into output file」 | 等比缩到 4096 以内，队列里写明「已按 4096×2304 输出」 |
+| 缩放到 25% 后小于 144×48 | NVENC 拒绝初始化 | 回退原尺寸；素材本身就小于 144 的话按最小尺寸放大 |
+| 竖拍手机视频（带旋转标记）+ 缩放 | 竖构图被硬压成横的 | 按转正后的方向算目标尺寸，`1080×1920` 不会变成 `1920×1080` |
+| ProRes / DNxHR 的 4:2:2、4:4:4 | 编出 HEVC Rext，显卡、手机、Safari 都解不了 | 统一降到 4:2:0，位深能留就留（10bit 走 `yuv420p10le`） |
+| 10bit 但不是 HDR 的工程素材 | 被误塞进色调映射链，`zscale` 报「no path between colorspaces」 | 只有真 HDR 才做映射，10bit SDR 只降位深 |
+| 5.1 音轨但声道布局是 unknown | AAC 报「Unsupported channel layout "6 channels"」，整个文件压不出来 | 自动补 `aformat` 把布局名改对，声道数不变 |
+| 老卡吃不下 p6 + 空间 AQ + multipass | 初始化失败 | 启动时试跑一次，不吃就退回最小参数集 |
+| AV1 选 MOV 容器 | ffmpeg 报「av1 only supported in MP4 and AVIF」 | 选了 AV1 时导出格式里不出现 MOV |
 
 ### 队列：先告诉你多大，再开始压
 
@@ -178,6 +199,63 @@ PDF 的导出按钮不再弹「合并为 1 个 / 按来源 / PNG / JPG」选项�
 
 另一半是像素格式：合成时必须显式 `-pix_fmt yuv420p`。PNG 是 RGB，而 NVENC 支持 HEVC Rext 的`gbrp`，ffmpeg 会自动协商成「RGB 直编」—— 产出的文件尺寸、帧率、时长全对，但绝大多数播放器把 G/B/R 三个平面当成 Y/U/V 解释，画面就成了**整体绿配品红**（白色变粉紫、暗部变绿）。  
 这是个光看元数据发现不了的坑，所以 `tools/check_color.py` 把像素格式和逐帧 RGB 均值都纳入了检查。
+
+---
+
+## 转为 GIF
+
+视频页的第三个页签，把一段视频转成动图。三个参数，一行一组：
+
+| 参数    | 选项                                | 说明                                  |
+| ----- | --------------------------------- | ----------------------------------- |
+| 分辨率倍率 | ×0.25 / ×0.5 / ×1（默认）/ ×2          | ×1 = 源尺寸。尺寸每减半，体积降到 1/4              |
+| 颜色数   | 32 / 64 / 128 / 256（默认）/ 512 / 保留原本 | GIF 调色板硬上限 256 色，512 与「保留原本」实际按 256 输出 |
+| 帧率    | 5 / 10（默认）/ 24 / 25 / 50 / 60 / 保留原本 | 动图 10fps 足够；「保留原本」按源视频抽帧            |
+
+队列里的「导出格式 / 预计导出大小」两列、面板底部的规格行都会跟着参数实时重算 ——
+和压缩页、AI 页是同一套刷新链路，不用点「开始」才知道这一下会出来个多大的文件。
+体积超过 60 MB 或源片超过 30 秒时，黄色警示行会给出降档建议。
+
+### 为什么要走两遍
+
+GIF 是 8 位索引色：每一帧存的不是 RGB，而是「调色板里的第几号颜色」。所以编码前必须先有一张
+调色板，而调色板得统计完整个片子才能定稿。程序按标准做法走两遍：
+
+```
+第一遍  ffmpeg -i in.mp4 -vf "fps=10,scale=640:360:flags=lanczos,palettegen=max_colors=256:stats_mode=diff" palette.png
+第二遍  ffmpeg -i in.mp4 -i palette.png -filter_complex "[0:v]fps=10,scale=640:360:flags=lanczos[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=3" -loop 0 out.gif
+```
+
+进度条上 0–45% 是第一遍、45–100% 是第二遍。两遍都要解码全片，所以总体上比压制慢一截。
+
+**没选单命令写法**（把 `palettegen` 和 `paletteuse` 串进同一个 `filter_complex`）：那样
+另一支视频流要被缓存在内存里等调色板，10 秒 1080p 就能吃掉几个 GB，长片直接 OOM。
+
+`stats_mode=diff` 让直方图偏向「帧间发生变化」的区域 —— 大片静止的背景不该占掉调色板配额，
+否则主体颜色会被挤掉。抖动用 `bayer`（有序抖动）而不是 `sierra2_4a`（误差扩散）：前者的
+噪点图案逐帧固定，LZW 压得动；后者是随机噪点，体积更大，动图还容易「沙沙」地闪。
+
+### 体积为什么这么大（说实话版）
+
+GIF 没有帧间预测，只有逐帧 LZW。而为了不让渐变出现色带，抖动会把平滑区域换成棋盘格噪点 ——
+这些高频图案几乎无法压缩。实测（1280×720 / 10fps / 256 色 / 5 秒）：
+
+| 素材 | 输出体积 | 每像素字节 |
+| --- | --- | --- |
+| 实拍照片推拉 | 31 MB | 0.71 |
+| 渐变合成画面 | 21 MB | 0.48 |
+| 随机噪点 | 39 MB | 0.88 |
+| 大块纯色图形 | 3.5 MB | 0.03 |
+
+同样内容压成 MP4 只要 2 MB，差了一个数量级。这是格式本身的代价，不是参数没调好 ——
+把抖动关掉（`dither=none`）只降 20%，打开帧间差分（`diff_mode=rectangle`）对全屏运动的素材
+毫无作用。Photoshop 的「导出为 Web 所用格式」走的是同一套索引色量化思路，体量也在同一档。
+
+想小就三条路，效果都是立竿见影的：**降倍率**（×0.5 → 1/4）、**降帧率**（10 → 5 减半）、
+**减颜色数**（256 → 32 约省两成）。
+
+一句话建议：动图默认按 ×0.5 / 10fps 起步，看着够用再往上调。预估体积按每像素 0.62 字节
+（256 色）建模，实拍素材误差在 ±35% 内，纯色/线条类画面会明显高估 —— 宁可报大不报小。
 
 ---
 
@@ -432,13 +510,13 @@ python tools/check_color.py 源.mp4 输出.mp4
 python build.py
 ```
 
-产物落在仓库上一级的 `zz box 0.7.0\`，里面是完整可运行目录（PyInstaller onedir 模式，比 onefile启动快得多），`bin\` 下的 FFmpeg 与 AI 引擎会一并带上。想换位置就传一个路径：  
+产物落在仓库上一级的 `zz box 0.7.2\`，里面是完整可运行目录（PyInstaller onedir 模式，比 onefile启动快得多），`bin\` 下的 FFmpeg 与 AI 引擎会一并带上。想换位置就传一个路径：  
 `python build.py "D:\some\where\ZZBox"`。
 
 打完必须验一遍：
 
 ```bash
-"zz box 0.7.0\ZZBox.exe" --selftest --quiet
+"zz box 0.7.2\ZZBox.exe" --selftest --quiet
 ```
 
 结果写在同目录的 `logs\selftest.txt`，最后一行是 `RESULT = PASS`。它会真跑一段转码、一次图片压缩、一次图片超分，还有 PDF 合成与 PDF 图片压缩 —— 后者专门用来验证 `pypdf` 和 `pdfium.dll` 有没有被PyInstaller 漏收。
@@ -451,7 +529,7 @@ python build.py
 
 ```
 gpu-video-encoder/
-├── zz box 0.7.0/        成品：ZZBox.exe + _internal/ + bin/（FFmpeg 与 AI 引擎）+ licenses/
+├── zz box 0.7.2/        成品：ZZBox.exe + _internal/ + bin/（FFmpeg 与 AI 引擎）+ licenses/
 └── zz box code/         纯源码，不含 bin/ 与构建产物
 ```
 
@@ -467,6 +545,7 @@ ZZBox/
 │   │   ├── media.py        ffprobe 解析、格式化（分辨率·帧率·时长、体积）
 │   │   ├── encoder.py      命令行构造、体积估算、缩放计算
 │   │   ├── runner.py       单进程执行、ffmpeg 进度解析、取消
+│   │   ├── gif.py          GIF：调色板量化、两遍命令、体积估算、双阶段执行器
 │   │   ├── ai.py           AI 增强：引擎探测、显存档位、四段管线编排
 │   │   ├── ai_runner.py    多阶段执行器（数帧数 + ffmpeg 进度，加权汇总）
 │   │   ├── image.py        图片：探测、格式/质量/缩放、超分命令、体积估算
@@ -564,21 +643,15 @@ Drop files in, click once. Video goes to the GPU to shrink, extract audio, upsca
 images get converted, shrunk and upscaled two to four times in batches;
 PDF pages get reordered one cell at a time, merged, split — and compression swaps only the images, never the text.
 
-![Release](https://img.shields.io/badge/release-v0.7.0-2f6fed)
+![Release](https://img.shields.io/badge/release-v0.7.2-2f6fed)
+
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
+
 ![Python](https://img.shields.io/badge/python-3.13-3776ab)
+
 ![License](https://img.shields.io/badge/license-MIT-3da639)
 
 </div>
-<img width="1121" height="791" alt="image" src="https://github.com/user-attachments/assets/c32d1948-3856-425c-b79c-82580a4c6095" />
-
-
-## 💬 Contact<br>
-Blog：http://yuemoon.vip/<br>
-GitHub：@YueMoon99<br>
-Blibili：UID223633562<br>
-YouTube：@YueMoon99<br>
-
 
 |        Video        |       Images        |      PDF      |
 | :-----------------: | :-----------------: | :-----------: |
@@ -648,6 +721,34 @@ Decode runs on the CPU, encode goes to the GPU (NVENC). Rough size differences b
 | AV1     | ~75%                  | RTX 40 series + |
 
 A fully GPU pipeline (hardware decode plus scaling in VRAM) isn't done yet; the decode half still burns CPU.
+
+### HDR sources
+
+Whether 10-bit HDR (HDR10 / HLG, `yuv420p10le` + `smpte2084`) can be encoded directly depends on the codec:
+
+| Encoder | 10-bit | Notes |
+| --- | --- | --- |
+| HEVC | Yes | HDR and its colour tags pass through untouched; works from Pascal (GTX 10 series) up |
+| H.264 | No | Only Blackwell (RTX 50 series) can encode 10-bit; every earlier generation is 8-bit only |
+
+Pick H.264 for an HDR source and the tool tone-maps HDR→SDR on its own (`zscale` + `tonemap=hable`), converting BT.2020/PQ to BT.709 and rewriting the colour tags. Without that, players would apply an HDR transfer curve to 8-bit data and the whole picture turns grey. The cost is the HDR itself; the queue row is marked "HDR tone-mapped to SDR".
+
+There is one more hardware trap: `-b_ref_mode middle` (B-frames as references) needs Turing or newer. Hard-coding it makes NVENC fail to initialize on Pascal / Maxwell / Volta — the symptom is "neither H.264 nor HEVC works". The tool probes for it at startup and falls back to `-b_ref_mode 0` on older cards.
+
+### Sources that hit a hardware limit
+
+NVENC has hard limits. Every case below is either probed at startup or converted up front, so the raw ffmpeg error never reaches the user:
+
+| Case | What happens without the guard | What the tool does |
+| --- | --- | --- |
+| 8K / 5K / panoramic clip with H.264 | Init fails, all you see is "Nothing was written into output file" | Scales down proportionally to fit 4096 and notes "outputting 4096×2304" |
+| 25% scale ends up under 144×48 | NVENC refuses to initialize | Falls back to the original size; if the source itself is smaller, it upscales to the minimum |
+| Phone video with a rotation tag + scaling | Portrait footage gets squashed into landscape | Target size is computed after rotation; `1080×1920` stays `1080×1920` |
+| 4:2:2 / 4:4:4 from ProRes or DNxHR | Encodes HEVC Rext, which GPUs, phones and Safari can't decode | Always converts to 4:2:0, keeping the bit depth when possible (`yuv420p10le`) |
+| 10-bit but not HDR (editing codecs) | Pushed through the tone-mapping chain, and `zscale` fails with "no path between colorspaces" | Only real HDR is tone-mapped; 10-bit SDR just drops to 8-bit |
+| 5.1 audio with an unknown channel layout | AAC errors with `Unsupported channel layout "6 channels"` and the whole encode dies | Adds `aformat` to name the layout; channel count is untouched |
+| Older card that rejects p6 + spatial AQ + multipass | Init fails | Probes once at startup and falls back to a minimal parameter set |
+| AV1 with the MOV container | ffmpeg: "av1 only supported in MP4 and AVIF" | MOV is not offered once AV1 is selected |
 
 ### Queue: the size comes first, the encoding second
 
@@ -728,6 +829,71 @@ Splitting uses `scale=in_color_matrix=…:in_range=…` to pin the YUV→RGB coe
 
 The other half is pixel format: merging must state `-pix_fmt yuv420p` explicitly. PNG is RGB, and NVENC supports HEVC Rext `gbrp`, so ffmpeg happily negotiates "encode RGB directly" — the file has the right size, frame rate and duration, but most players read the G/B/R planes as Y/U/V and the picture comes out **green with magenta** (whites turn pink-purple, shadows turn green).
 Metadata inspection won't catch it, so `tools/check_color.py` checks both the pixel format and per-frame RGB means.
+
+---
+
+## To GIF
+
+The third tab on the video page turns a clip into an animated GIF. Three parameters, one per row:
+
+| Parameter | Options | Notes |
+| --- | --- | --- |
+| Scale | ×0.25 / ×0.5 / ×1 (default) / ×2 | ×1 = source size. Halving each side cuts the file to 1/4 |
+| Colors | 32 / 64 / 128 / 256 (default) / 512 / Keep | GIF palettes cap at 256 colors; 512 and Keep both output 256 |
+| Frame rate | 5 / 10 (default) / 24 / 25 / 50 / 60 / Keep | 10 fps is plenty for a GIF; Keep samples at the source rate |
+
+The queue's "Export format / Est. size" columns and the spec line under the panel update live as you
+change anything — the same refresh path the compression and AI pages use, so you never have to hit
+Start to find out how big the result will be. Over 60 MB or a source longer than 30 s, the yellow
+warning line suggests a lower setting.
+
+### Why it runs twice
+
+GIF stores indices into a palette, not RGB. A palette has to be derived from the whole clip before
+the first frame can be encoded, so the program does the standard two passes:
+
+```
+pass 1  ffmpeg -i in.mp4 -vf "fps=10,scale=640:360:flags=lanczos,palettegen=max_colors=256:stats_mode=diff" palette.png
+pass 2  ffmpeg -i in.mp4 -i palette.png -filter_complex "[0:v]fps=10,scale=640:360:flags=lanczos[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=3" -loop 0 out.gif
+```
+
+0–45% on the progress bar is pass one, 45–100% is pass two. Both decode the whole clip, so it is
+noticeably slower than plain encoding.
+
+The single-command form (chaining `palettegen` and `paletteuse` inside one `filter_complex`) was
+deliberately avoided: the other branch has to be buffered in memory while the palette is built, so
+ten seconds of 1080p eats several GB and anything longer runs out of memory.
+
+`stats_mode=diff` biases the histogram toward regions that change between frames — a large static
+background shouldn't consume palette slots and squeeze out the subject. Dithering uses `bayer`
+(ordered) rather than `sierra2_4a` (error diffusion): the ordered pattern is identical frame to
+frame, which LZW can compress; diffusion scatters random noise, making the file bigger and the
+animation shimmer.
+
+### Why the files are so large
+
+GIF has no inter-frame prediction, only per-frame LZW. And to keep gradients from banding, dithering
+replaces smooth areas with checkerboard noise — high-frequency detail that barely compresses.
+Measured at 1280×720 / 10 fps / 256 colors / 5 s:
+
+| Content | Output | Bytes per pixel |
+| --- | --- | --- |
+| Real photo, slow push-in | 31 MB | 0.71 |
+| Synthetic gradient | 21 MB | 0.48 |
+| Random noise | 39 MB | 0.88 |
+| Large flat color blocks | 3.5 MB | 0.03 |
+
+The same content as MP4 is about 2 MB — an order of magnitude apart. That's the format, not a
+misconfigured setting: turning dithering off (`dither=none`) only saves ~20%, and enabling
+`diff_mode=rectangle` does nothing for full-frame motion. Photoshop's "Export for Web" uses the same
+indexed-color approach and lands in the same range.
+
+Three levers, each immediately visible: **lower the scale** (×0.5 → 1/4 the size), **lower the frame
+rate** (10 → 5 halves it), **fewer colors** (256 → 32 saves about 20%).
+
+Rule of thumb: start at ×0.5 / 10 fps and go up only if it isn't good enough. The estimate models
+0.62 bytes per pixel at 256 colors — within ±35% for real footage, and deliberately pessimistic for
+flat or line-art content.
 
 ---
 
@@ -980,13 +1146,13 @@ python tools/check_color.py source.mp4 output.mp4
 python build.py
 ```
 
-The output lands in `zz box 0.7.0\` one level above the repo — a complete runnable folder (PyInstaller onedir, much faster to start than onefile), with the FFmpeg and AI engines from `bin\` carried along. To change the location, pass a path:
+The output lands in `zz box 0.7.2\` one level above the repo — a complete runnable folder (PyInstaller onedir, much faster to start than onefile), with the FFmpeg and AI engines from `bin\` carried along. To change the location, pass a path:
 `python build.py "D:\some\where\ZZBox"`.
 
 Always verify a build:
 
 ```bash
-"zz box 0.7.0\ZZBox.exe" --selftest --quiet
+"zz box 0.7.2\ZZBox.exe" --selftest --quiet
 ```
 
 The result goes to `logs\selftest.txt` in the same folder and the last line is `RESULT = PASS`. It really runs a transcode, an image compression, an image upscale, plus PDF assembly and PDF image compression — the last two exist to prove that `pypdf` and `pdfium.dll` weren't dropped by PyInstaller.
@@ -999,7 +1165,7 @@ Two side-by-side folders when delivered:
 
 ```
 gpu-video-encoder/
-├── zz box 0.7.0/        build: ZZBox.exe + _internal/ + bin/ (FFmpeg & AI engines) + licenses/
+├── zz box 0.7.2/        build: ZZBox.exe + _internal/ + bin/ (FFmpeg & AI engines) + licenses/
 └── zz box code/         source only, no bin/ and no build artifacts
 ```
 
@@ -1015,6 +1181,7 @@ ZZBox/
 │   │   ├── media.py        ffprobe parsing and formatting (resolution·fps·duration, size)
 │   │   ├── encoder.py      command construction, size estimation, scaling math
 │   │   ├── runner.py       single-process execution, ffmpeg progress parsing, cancel
+│   │   ├── gif.py          GIF: palette quantization, two-pass commands, size estimate, executor
 │   │   ├── ai.py           AI enhance: engine detection, VRAM tiers, four-stage pipeline
 │   │   ├── ai_runner.py    multi-stage executor (frame counts + ffmpeg progress, weighted)
 │   │   ├── image.py        images: probe, format/quality/scale, upscale command, size estimate
@@ -1095,5 +1262,6 @@ If you redistribute: keep the `licenses/` folder and stay able to supply the mat
 - [ncnn](https://github.com/Tencent/ncnn) — the inference framework behind both; the Vulkan backend is what keeps this tool free of a CUDA install
 
 ---
+
 <sub><a href="#zh">↑ 返回中文 / Back to Chinese</a></sub>
 

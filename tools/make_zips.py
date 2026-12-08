@@ -15,9 +15,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 SRC_DIR = f"ZZBox v{VERSION}"              # zip 里的顶层目录名，解压不散一地
-SRC = ROOT.parent / "zz box 0.7.1"         # 打包产物实际位置（与 build.py 默认输出一致）
+SRC = ROOT.parent / "zz box 0.7.2"         # 打包产物实际位置（与 build.py 默认输出一致）
 STAGE = ROOT / "_stage" / "zip"
 # lite 包剔除的二进制：只有这两个是 GPL，AI 引擎（ncnn）是 BSD
 DROP_IN_LITE = ("bin/ffmpeg.exe", "bin/ffprobe.exe")

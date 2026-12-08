@@ -71,6 +71,15 @@ from app.core.encoder import (
     make_output_path,
     make_output_with_suffix,
 )
+from app.core.gif import (
+    GifRunner,
+    GifSettings,
+    build_gif_commands,
+    estimate_gif_bytes,
+    gif_target,
+    make_gif_output_path,
+    palette_path,
+)
 from app.core.image import (
     IMAGE_EXT,
     ImageInfo,
@@ -115,7 +124,7 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.7.1"
+APP_VERSION = "v0.7.2"
 
 VIDEO_EXT = {
     ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".ts", ".m4v",
@@ -225,6 +234,10 @@ class MainWindow(QMainWindow):
         self._progress_pct = 0
         self.settings = EncodeSettings()
         self.ai_settings = AiSettings()
+        # GIF 是第三条管线：它复用压制的进度/完成/托盘逻辑，但命令构造、
+        # 输出命名、体积模型全是自己的一套，所以参数单独存一份。
+        self.gif_settings = GifSettings()
+        self._gif_run = False
         # AI 引擎与显存档位：环境探测完成前先留空，UI 上显示「检测中」
         self.engines: dict = {}
         self._ai_root: Path | None = None
@@ -303,6 +316,12 @@ class MainWindow(QMainWindow):
         self.runner = EncodeRunner(self)
         self.runner.progress.connect(self._on_progress)
         self.runner.finished.connect(self._on_finished)
+
+        # GIF 是两遍（调色板 → 映射），自带一个把两段拼成一条进度条的壳，
+        # 对外信号签名与 EncodeRunner 一致，所以直接接到同两个槽上。
+        self.gif_runner = GifRunner(self)
+        self.gif_runner.progress.connect(self._on_progress)
+        self.gif_runner.finished.connect(self._on_finished)
 
         self.ai_runner = AiRunner(self)
         self.ai_runner.progress.connect(self._on_ai_progress)
@@ -689,10 +708,13 @@ class MainWindow(QMainWindow):
         self.table.delete_pressed.connect(self._delete_selected)
         lay.addWidget(self._queue_frame(self.table), 1)
 
-        # ---- 参数页：视频压缩 / AI 增强 ----
+        # ---- 参数页：视频压缩 / AI 增强 / 转为 GIF ----
         self.tabs = PropertyTabs()
         self.tabs.add_page(self._page_compress(), "视频压缩", "缩放、编码与音轨处理")
         self.tabs.add_page(self._page_ai(), "AI 增强", "超分辨率重建与 AI 补帧")
+        self.tabs.add_page(
+            self._page_gif(), "转为 GIF", "截取动图：调色板量化、抽帧与缩放"
+        )
         self.tabs.finish_tabs()
         self.tabs.currentChanged.connect(self._on_tab_changed)
         lay.addWidget(self.tabs)
@@ -2235,6 +2257,133 @@ class MainWindow(QMainWindow):
         panel.pin_height()
         return panel
 
+    # ------------------------------------------------------------ 视频 GIF 面板
+    def _page_gif(self) -> QWidget:
+        """三行参数，一行一组：倍率 / 颜色数 / 帧率。
+
+        没做成三列：颜色数要 6 颗胶囊、帧率要 7 颗，缩到半格会挤成一团。
+        整行铺开反而清爽 —— 这一页本来就只有三个参数，高度也压得住。
+        """
+        panel = OptionPanel(1)
+        self.gif_panel = panel
+
+        self.gif_scale = ChipGroup(
+            [("0.25", "×0.25"), ("0.5", "×0.5"), ("1", "×1"), ("2", "×2")],
+            fill=True,
+        )
+        self.gif_scale.set_value("1")
+        self.gif_scale.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_scale.button("0.25").setToolTip(
+            "四分之一尺寸，适合表情包；体积约为 ×1 的 1/16"
+        )
+        self.gif_scale.button("2").setToolTip(
+            "放大 2 倍不增加信息量，只是把像素拉大；GIF 体积会涨到 4 倍"
+        )
+
+        # 512 与「保留原本」都落到 GIF 的 256 色上限 —— 选项留着，是让用户
+        # 按自己的直觉去点，而不是发现「没有 512」后怀疑软件砍了功能。
+        self.gif_colors = ChipGroup(
+            [
+                ("32", "32"),
+                ("64", "64"),
+                ("128", "128"),
+                ("256", "256"),
+                ("512", "512"),
+                ("keep", "保留原本"),
+            ],
+            fill=True,
+        )
+        self.gif_colors.set_value("256")
+        self.gif_colors.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_colors.button("32").setToolTip(
+            "色数最省，渐变会出现明显色带，适合线条/文字类画面"
+        )
+        self.gif_colors.button("256").setToolTip("GIF 的满色板，画质最好，体积也最大")
+        self.gif_colors.button("512").setToolTip(
+            "GIF 规范上限 256 色，这一档按 256 输出"
+        )
+        self.gif_colors.button("keep").setToolTip(
+            "保留源素材的观感，但 GIF 最高只能装 256 色，实际按 256 输出"
+        )
+
+        self.gif_fps = ChipGroup(
+            [
+                ("5", "5"),
+                ("10", "10"),
+                ("24", "24"),
+                ("25", "25"),
+                ("50", "50"),
+                ("60", "60"),
+                ("keep", "保留原本"),
+            ],
+            fill=True,
+        )
+        self.gif_fps.set_value("10")
+        self.gif_fps.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_fps.button("10").setToolTip("动图最常见的帧率，体积与流畅度的平衡点")
+        self.gif_fps.button("keep").setToolTip(
+            "按源视频帧率抽帧；60fps 的素材转出来会比 10fps 大 6 倍"
+        )
+
+        panel.add("分辨率倍率", self.gif_scale, tag_w=72)
+        panel.add("颜色数", self.gif_colors, tag_w=72)
+        panel.add("帧率", self.gif_fps, tag_w=72)
+
+        self.gif_note = panel.note
+        self.gif_alert = panel.alert
+        panel.set_note("选择文件后显示 GIF 规格")
+        panel.pin_height()
+        return panel
+
+    def _collect_gif(self) -> GifSettings:
+        return GifSettings(
+            scale=self.gif_scale.value() or "1",
+            colors=self.gif_colors.value() or "256",
+            fps=self.gif_fps.value() or "10",
+            output_dir=self.out_dir.text().strip(),
+        )
+
+    def _refresh_gif(self) -> None:
+        """面板底部两行：这一下会产出多大的 GIF，以及要不要劝退。
+
+        GIF 的体积比视频难有直觉 —— 同样 5 秒 720p，压成 MP4 是 2 MB，
+        转成 GIF 是 30 MB。所以这里把帧数和体积都摆出来，超了就给替代建议。
+        """
+        if not hasattr(self, "gif_panel"):
+            return
+        s = self._collect_gif()
+        m = self._current_media()
+        if not m or not m.ok:
+            self.gif_panel.set_note("选择文件后显示 GIF 规格")
+            self.gif_panel.set_alert("")
+            return
+        w, h = gif_target(m, s)
+        if not w or not h:
+            self.gif_panel.set_note("选择文件后显示 GIF 规格")
+            self.gif_panel.set_alert("")
+            return
+        fps = s.fps_value(m)
+        frames = max(1, int(round(m.duration * fps)))
+        size = estimate_gif_bytes(m, s)
+        self.gif_panel.set_note(
+            f"输出 {w}×{h} · {s.color_note()} · {fps:g}fps · "
+            f"{frames} 帧 · 约 {human_size(size)}"
+        )
+
+        alerts: list[str] = []
+        if size >= 60 * 1048576:
+            alerts.append("体积很大，降到 ×0.5 或把帧率调低能小一个量级")
+        if m.duration >= 30:
+            alerts.append(f"源片 {m.duration_text}，GIF 不适合长片段，建议先裁短")
+        self.gif_panel.set_alert("⚠ " + " · ".join(alerts) if alerts else "")
+
+    def _refresh_gif_rows(self) -> None:
+        """GIF 参数一变，队列里每行的规格与预估都要跟着重算。"""
+        s = self._collect_gif()
+        for path in self.files:
+            self._paint_row(path, None)
+        self._refresh_gif()
+
     # ------------------------------------------------------------ 托盘
     def _setup_tray(self) -> None:
         if not Tray.available():
@@ -2266,8 +2415,12 @@ class MainWindow(QMainWindow):
             name = self.files[self._index].name
             pct = self._progress_pct
             # 工具类任务和压制共用托盘，措辞得跟着换，不然抽音频也显示“压制中”
-            verb = {"encode": "压制中", "ai": "AI 增强中"}.get(
-                self._mode, self.TOOL_PROGRESS.get(self._mode, "处理中")
+            verb = (
+                "转 GIF 中"
+                if self._gif_run
+                else {"encode": "压制中", "ai": "AI 增强中"}.get(
+                    self._mode, self.TOOL_PROGRESS.get(self._mode, "处理中")
+                )
             )
             return (
                 f"{verb} {pct}% · {self._index + 1}/{total}",
@@ -2992,6 +3145,16 @@ class MainWindow(QMainWindow):
             )
             return info.spec_text, out, human_size(info.size), est
 
+        if self._tab == 2:
+            gs = self._collect_gif()
+            w, h = gif_target(info, gs)
+            if not w or not h:
+                return info.spec_text, "—", human_size(info.size), "—"
+            fps = gs.fps_value(info)
+            out = f"{w}×{h} · {fps:g}fps · GIF"
+            est = human_size(estimate_gif_bytes(info, gs))
+            return info.spec_text, out, human_size(info.size), est
+
         settings = s or self._collect()
         w, h = compute_target(info, settings)
         out = f"{w}×{h} · {info.fps_text} · {info.duration_text}" if w and h else "—"
@@ -3066,6 +3229,7 @@ class MainWindow(QMainWindow):
             self._paint_row(key)
             self._refresh_scale_preview()
             self._refresh_ai()
+            self._refresh_gif()
         except Exception as exc:  # noqa: BLE001
             self._report_meta_crash(key, exc, img=False)
 
@@ -3178,6 +3342,7 @@ class MainWindow(QMainWindow):
     def _on_selection_changed(self) -> None:
         self._refresh_scale_preview()
         self._refresh_ai()
+        self._refresh_gif()
         has_sel = bool(self._selected_rows())
         idle = not self._busy()
         self.btn_retry_sel.setEnabled(has_sel and idle)
@@ -3374,6 +3539,7 @@ class MainWindow(QMainWindow):
         # 队列的「导出格式 / 预计导出大小」两列按页签换口径，切页要重画
         self._refresh_rows()
         self._refresh_ai()
+        self._refresh_gif()
         self._sync_tray()
 
     def _refresh_ai(self) -> None:
@@ -3544,19 +3710,27 @@ class MainWindow(QMainWindow):
         """
         init = self.out_dir.text().strip()
         if not init:
-            if mode == "video" and self.files:
+            if mode in ("video", "gif") and self.files:
                 init = str(self.files[0].parent)
             elif mode == "image" and self.img_files:
                 init = str(self.img_files[0].parent)
             elif mode == "pdf" and self.pdf_items:
                 init = str(Path(self.pdf_items[0].ref.src).parent)
-        titles = {"video": "导出视频", "image": "导出图片", "pdf": "导出 PDF"}
+        titles = {
+            "video": "导出视频",
+            "gif": "导出 GIF",
+            "image": "导出图片",
+            "pdf": "导出 PDF",
+        }
         formats = None
         if mode == "video":
             # 「保存类型」跟着当前页签的编码器走：视频压缩页看 enc_chips，
             # AI 页看 ai_enc_chips —— 两页各有各的编码器，混用会给出错的选项。
             enc = (self._collect_ai() if self._tab == 1 else self._collect()).encoder
             formats = video_formats(enc)
+        elif mode == "gif":
+            # GIF 没有第二个可选容器，保存类型这一栏不出现（和图片同一个道理）
+            formats = [("gif", "GIF 动图 (*.gif)")]
         choice = ExportDialog.get_choice(
             self,
             title=titles.get(mode, "导出"),
@@ -3565,7 +3739,7 @@ class MainWindow(QMainWindow):
             initial_dir=init,
             formats=formats,
             # 图片的格式在面板上选过了，导出只决定落点，不再让人重复选一遍
-            show_format=mode != "image",
+            show_format=mode not in ("image", "gif"),
         )
         if choice is None:
             return None
@@ -3578,6 +3752,7 @@ class MainWindow(QMainWindow):
             return None
         ext = {"mp4": ".mp4", "mkv": ".mkv", "mov": ".mov",
                "png": ".png", "jpg": ".jpg", "webp": ".webp",
+               "gif": ".gif",
                "pdf": ".pdf", "pdf_one": ".pdf", "pdf_many": ".pdf"}.get(
             choice.fmt, ""
         )
@@ -3599,6 +3774,7 @@ class MainWindow(QMainWindow):
         """
         return (
             self.runner.busy()
+            or self.gif_runner.busy()
             or self.ai_runner.busy()
             or self.img_runner.busy()
             or self.pdf_runner.busy()
@@ -3612,7 +3788,12 @@ class MainWindow(QMainWindow):
         if self._page == 1:
             self.btn_start.setText("开始超分" if self.img_tab == 1 else "开始压缩")
             return
-        self.btn_start.setText("开始增强" if self._tab == 1 else "开始压制")
+        if self._tab == 1:
+            self.btn_start.setText("开始增强")
+        elif self._tab == 2:
+            self.btn_start.setText("转为 GIF")
+        else:
+            self.btn_start.setText("开始压制")
 
     def _set_running(self, running: bool) -> None:
         for w in (
@@ -3629,6 +3810,9 @@ class MainWindow(QMainWindow):
             self.ai_denoise_chips,
             self.ai_sharpen_chips,
             self.ai_enc_chips,
+            self.gif_scale,
+            self.gif_colors,
+            self.gif_fps,
             self.img_fmt_chips,
             self.img_quality_slider,
             self.img_side_chips,
@@ -3724,6 +3908,9 @@ class MainWindow(QMainWindow):
         if self._tab == 1:
             self._start_ai()
             return
+        if self._tab == 2:
+            self._start_gif()
+            return
         if not self.files:
             QMessageBox.information(
                 self, "没有文件", "先把视频拖进来，或点右上角“+”添加文件。"
@@ -3765,6 +3952,76 @@ class MainWindow(QMainWindow):
         self._ok = 0
         self._fail = 0
         self._stopping = False
+        # 上一轮如果是「转为 GIF」，这个标志还留着 True —— 不清掉的话这一轮
+        # 压制会走进 GIF 的命令分支，行状态还会印成「转 GIF 中」。
+        self._gif_run = False
+        self._mode = "encode"
+        self._tool_jobs = []
+        self._tool_cur = None
+        self._set_running(True)
+        self._set_progress(0)
+        self._run_next()
+
+    def _start_gif(self) -> None:
+        """转 GIF 的入口。
+
+        和压制共用一个执行器槽位与完成回调，差别只在命令构造 —— 所以这里
+        只负责「确认有活可干、问落点、重置计数」，具体每一条命令交给
+        `_run_next` 按 `_gif_run` 分流。
+        """
+        if self._busy():
+            return
+        if not self.files:
+            QMessageBox.information(
+                self, "没有文件", "先把视频拖进来，或点右上角“+”添加文件。"
+            )
+            return
+        if not self.env or not self.env.ffmpeg:
+            QMessageBox.information(
+                self, "正在检测环境", "还在确认 ffmpeg，稍等一两秒再开始。"
+            )
+            return
+
+        # 已经压过的行也能转 GIF —— 两件事互不相干，不该因为「压过了」就拒收。
+        # 失败的行不自动重算，留着让用户自己判断要不要重试。
+        pending = [
+            p
+            for p in self.files
+            if not self._state(p).locked and self._state(p).phase in ("ready", "done")
+        ]
+        if not pending:
+            QMessageBox.information(
+                self,
+                "没有可转的文件",
+                "所有项目都已完成或被锁定。\n"
+                "点行尾的「重提」可以把它们重新放回队列。",
+            )
+            return
+        for p in pending:
+            st = self._state(p)
+            if st.phase == "done":
+                st.phase, st.status, st.tip = "ready", "", ""
+
+        choice = self._ask_export(
+            "gif",
+            default_name=pending[0].stem if len(pending) == 1 else "",
+            count=len(pending),
+        )
+        if choice is None:
+            # 上面刚把 done 改成 ready，取消导出得还原，否则队列看着像没跑过
+            self._rebuild_list()
+            return
+
+        self.gif_settings = self._collect_gif()
+        self.gif_settings.output_dir = str(choice.out_dir)
+        self._single_out_name = self._single_name(choice, len(pending))
+
+        self._index = -1
+        self._cursor = 0
+        self._ok = 0
+        self._fail = 0
+        self._stopping = False
+        self._gif_run = True
         self._mode = "encode"
         self._tool_jobs = []
         self._tool_cur = None
@@ -3796,7 +4053,7 @@ class MainWindow(QMainWindow):
         path = self.files[idx]
         st = self._state(path)
         st.phase = "running"
-        st.status = "压制中 0%"
+        st.status = "转 GIF 中 0%" if self._gif_run else "压制中 0%"
         st.tip = ""
         self._repaint_row(path)
 
@@ -3812,6 +4069,28 @@ class MainWindow(QMainWindow):
             self._repaint_row(path)
             self._fail += 1
             QTimer.singleShot(20, self._run_next)
+            return
+
+        self._set_progress(0)
+
+        if self._gif_run:
+            # GIF 是两遍：先落调色板，再按调色板映射。两条命令都交给
+            # GifRunner，它负责把两段的进度拼成一条 0-100% 的进度条。
+            gout = make_gif_output_path(path, self.gif_settings)
+            gout = self._named_output(gout)
+            cmd1, cmd2, gif_warns = build_gif_commands(
+                info,
+                self.gif_settings,
+                self.env.ffmpeg,
+                gout,
+                tonemap=bool(self.env.tonemap),
+            )
+            if gif_warns:
+                note = "；".join(gif_warns)
+                st.extra["note"] = note
+                st.tip = note
+                self._repaint_row(path)
+            self.gif_runner.start(cmd1, cmd2, info.duration, palette_path(gout))
             return
 
         out = make_output_path(path, self.settings, self.settings.encoder)
@@ -3830,7 +4109,6 @@ class MainWindow(QMainWindow):
             st.extra["note"] = note
             st.tip = note
             self._repaint_row(path)
-        self._set_progress(0)
         self.runner.start(res.cmd, info.duration)
 
     def _caps(self, key: str) -> EncCaps:
@@ -3861,7 +4139,7 @@ class MainWindow(QMainWindow):
         )
         if 0 <= self._index < len(self.files):
             st = self._state(self.files[self._index])
-            st.status = f"压制中 {pct}%"
+            st.status = f"{'转 GIF 中' if self._gif_run else '压制中'} {pct}%"
             self._repaint_row(self.files[self._index])
         self._sync_tray()
 
@@ -3880,7 +4158,7 @@ class MainWindow(QMainWindow):
                 self._fail += 1
             elif ok:
                 st.phase = "done"
-                st.status = "已完成压制"
+                st.status = "已转为 GIF" if self._gif_run else "已完成压制"
                 # 压制过程中记下的降级说明（HDR→SDR）在这里接力显示
                 st.tip = st.extra.pop("note", "")
                 self._ok += 1
@@ -3909,7 +4187,11 @@ class MainWindow(QMainWindow):
             # 窗口在托盘里的时候，用户只能靠这条通知知道压完了
             if not self.isVisible() and self.tray:
                 body = f"成功 {self._ok} 个 · 失败 {self._fail} 个"
-                self.tray.notify("压制完成" if self._fail == 0 else "任务结束", body)
+                if self._gif_run:
+                    head = "GIF 转换完成" if self._fail == 0 else "任务结束"
+                else:
+                    head = "压制完成" if self._fail == 0 else "任务结束"
+                self.tray.notify(head, body)
         self._refresh_count()
 
     def _cancel(self) -> None:
@@ -3919,6 +4201,8 @@ class MainWindow(QMainWindow):
             self.current_label.setText("正在停止…")
         elif self.runner.busy():
             self.runner.cancel()
+        elif self.gif_runner.busy():
+            self.gif_runner.cancel()
         elif self.ai_runner.busy():
             self.ai_runner.cancel()
         elif self.img_runner.busy():
@@ -4249,6 +4533,7 @@ class MainWindow(QMainWindow):
             if ret != QMessageBox.Yes:
                 return
 
+        self._gif_run = False
         self._mode = kind
         self._tool_jobs = jobs
         self._tool_ok = 0
@@ -4499,6 +4784,7 @@ class MainWindow(QMainWindow):
         self._ai_fail = 0
         self._index = -1
         self._stopping = False
+        self._gif_run = False
         self._mode = "ai"
         self.ai_settings = s
         self._set_running(True)

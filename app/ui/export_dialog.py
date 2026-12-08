@@ -42,6 +42,8 @@ EXPORT_FORMATS: dict[str, list[tuple[str, str]]] = {
         ("mov", "MOV 视频 (*.mov)"),
     ],
     "image": [],   # 图片不在这里选格式：面板上选过了，导出只决定落点
+    # GIF 同理：面板上没有格式选项，输出只可能是 .gif，列出来纯属占地方
+    "gif": [("gif", "GIF 动图 (*.gif)")],
     "pdf": [
         ("pdf_one", "PDF（合并为 1 个）"),
         ("pdf_many", "PDF（按来源分别导出）"),
@@ -58,6 +60,7 @@ FMT_EXT = {
     "png": ".png",
     "jpg": ".jpg",
     "webp": ".webp",
+    "gif": ".gif",
     "pdf": ".pdf",
     "pdf_one": ".pdf",
     "pdf_many": ".pdf",
@@ -231,7 +234,8 @@ class ExportDialog(QDialog):
         return base
 
     def _refresh_hint(self) -> None:
-        key = self.fmt_box.currentData() or ""
+        # GIF 页没有下拉框，扩展名固定是 .gif，从 mode 兜一下
+        key = self.fmt_box.currentData() or ("gif" if self._mode == "gif" else "")
         ext = FMT_EXT.get(key, "")
         name = safe_name(self.name_edit.text()) or self._default_name or "文件"
         n = max(1, int(getattr(self, "_file_count", 1) or 1))
@@ -240,7 +244,7 @@ class ExportDialog(QDialog):
         else:
             tail = f"{name}{ext}"
         target = self._target_dir()
-        if self._show_format:
+        if self._show_format or self._mode == "gif":
             self.hint.setText(f"输出到：{target}\\{tail}")
         else:
             # 后缀由处理时的格式决定（面板上可能选的是「保持原样」），

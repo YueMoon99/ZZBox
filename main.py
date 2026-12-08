@@ -44,12 +44,17 @@ def _report(exc_text: str) -> None:
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
 
+        from app import i18n
+
+        i18n.load()
         app = QApplication.instance() or QApplication(sys.argv)
         box = QMessageBox()
         box.setIcon(QMessageBox.Critical)
-        box.setWindowTitle("启动失败")
-        box.setText("程序启动时出错，无法继续运行。")
-        box.setInformativeText(f"错误详情已记录到：\n{path}\n\n请把这个文件发给开发者。")
+        box.setWindowTitle(i18n.tr("启动失败"))
+        box.setText(i18n.tr("程序启动时出错，无法继续运行。"))
+        box.setInformativeText(
+            i18n.tr("错误详情已记录到：\n{}\n\n请把这个文件发给开发者。").format(path)
+        )
         box.setDetailedText(exc_text)
         box.exec()
     except Exception:
@@ -355,12 +360,16 @@ def main() -> int:
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
+    from app import i18n
     from app.ui import icons
     from app.ui.main_window import MainWindow
     from app.ui.style import build_qss, pick_font
 
     _set_app_id()
     app = QApplication(sys.argv)
+    # 先读上次选的语言，再装翻译补丁：之后所有 setText / setToolTip 都自动走词表
+    i18n.load()
+    i18n.install()
     app.setApplicationName("ZZBox")
     # 注意：别再设 setApplicationDisplayName，Qt 会把它拼到标题后面变成
     # "舟舟工具箱（ZZBox） v0.9.1 - 舟舟工具箱（ZZBox）"，标题栏会显得重复
@@ -372,6 +381,8 @@ def main() -> int:
     app.setFont(QFont(pick_font().strip('"'), 9))
     app.setStyleSheet(build_qss())
     win = MainWindow()
+    # 界面是用中文原文建的，这里按上次选的语言整体重扫一遍
+    i18n.retranslate_all()
     win.show()
     return app.exec()
 
