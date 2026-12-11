@@ -70,6 +70,8 @@ def _selftest() -> int:
     import subprocess
     import time
 
+    import shutil
+
     from app.core.encoder import EncodeSettings, build_command, make_output_path  # noqa: PLC0415
     from app.core.media import probe_media  # noqa: PLC0415
     from app.core.probe import probe_environment  # noqa: PLC0415
@@ -109,6 +111,10 @@ def _selftest() -> int:
         say(f"  ai {key}: ok={eng.ok} models={models} {eng.reason}")
 
     work = ROOT / "logs" / "_selftest"
+    # 先清干净再建：上一次自检留下的 live_video.mp4 之类还在时，新 ffmpeg
+    # 覆盖同名文件会撞车（Windows 上可能直接以 0xC000013A 退出），
+    # 于是「连跑两次自检，第二次必挂」—— 这个坑踩过一次就够
+    shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
     src = work / "in.mp4"
     create = subprocess.run(
@@ -342,9 +348,15 @@ def _selftest() -> int:
             pcmd, _ = build_photo_cmd(pic, vw, vh, "crop", env.ffmpeg, lp_photo)
             vcmd, _, _ = build_video_cmd(lm, ls, env.ffmpeg, lp_video)
             rc1 = subprocess.run(pcmd, capture_output=True).returncode
-            rc2 = subprocess.run(vcmd, capture_output=True).returncode
+            r2 = subprocess.run(vcmd, capture_output=True)
+            rc2 = r2.returncode
             if rc1 != 0 or rc2 != 0:
                 say(f"FAIL 实况图素材生成失败 rc={rc1}/{rc2}")
+                # 把 ffmpeg 最后几行原话带上：0xC000013A 这类退出码光看数字
+                # 猜不出来，只有它自己的报错能说清是文件被占还是显卡在忙
+                tail = (r2.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+                if tail:
+                    say("  ffmpeg: " + tail.replace("\n", " | "))
                 ok = False
             else:
                 build_motion_photo(lp_photo, lp_video, lp_out)

@@ -33,7 +33,18 @@ QWidget {{
     font-size: 12px;
 }}
 QLabel#title {{ font-size: 13px; font-weight: 500; }}
-QLabel#version {{ font-size: 11px; color: {DIM}; }}
+/* 顶栏版本号：平时是灰字，发现新版本时变绿并带上「→ vX.Y.Z」 */
+QPushButton#version {{
+    border: none;
+    padding: 0 2px;
+    background: transparent;
+    color: {DIM};
+    font-size: 11px;
+    text-align: left;
+}}
+QPushButton#version:hover {{ color: {TEXT}; }}
+QPushButton#version[hasUpdate="true"] {{ color: {OK_COLOR}; }}
+QPushButton#version[hasUpdate="true"]:hover {{ color: {OK_COLOR}; }}
 QLabel#hint {{ font-size: 11px; color: {DIM}; }}
 QLabel#alert {{ font-size: 11px; color: {WARN_COLOR}; }}
 QLabel#sectionTitle {{ font-size: 12px; color: {MUTED}; }}

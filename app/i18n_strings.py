@@ -964,4 +964,15 @@ STRINGS: dict[str, str] = {
     "{} → {}（{} 秒）": "{} → {} ({} s)",
     "片段 {} 秒偏长，实况照片一般在 1.5–3 秒":
         "{} s is long; live photos usually run 1.5–3 s",
+
+    # ------------------------------------------------------------ 检查更新
+    "点击查看发布页面，右键可检查更新":
+        "Click to open the release page; right-click to check for updates",
+    "发现新版本 {}，点击打开下载页":
+        "Version {} is available — click to open the download page",
+    "立即检查更新": "Check for updates now",
+    "启动时自动检查更新": "Check for updates on startup",
+    "检查中…": "Checking…",
+    "已是最新版本，或暂时连不上 GitHub":
+        "Already up to date, or GitHub is unreachable right now",
 }

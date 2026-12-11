@@ -13,8 +13,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (
+    QCursor,
+    QDesktopServices,
+    QGuiApplication,
+    QKeySequence,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -118,6 +124,7 @@ from app.core.pdf_runner import PdfRunner
 from app.core.pdf_images import PageStat, estimate_pdf, merge_pdf, stage_page
 from app.core.probe import EnvInfo, probe_environment, _find_tool
 from app.core.runner import EncodeRunner
+from app.core import update as updater
 from app.ui import icons, style
 from app.ui.export_dialog import ExportChoice, ExportDialog, video_formats
 from app.ui.live_page import LivePage
@@ -211,6 +218,8 @@ class _Emitter(QObject):
     # 图片压缩预估（后台真编码取样）：(代次, 源图路径, 质量, 预估字节)。
     # 和 PDF 页一样带代次，拖质量条时旧结果直接丢弃
     img_est_ready = Signal(int, str, int, int)
+    # 检查更新的结果：updater.Release 或 None。后台线程发，主线程收
+    update_ready = Signal(object)
 
 
 class MainWindow(QMainWindow):
@@ -325,6 +334,7 @@ class MainWindow(QMainWindow):
         self.emitter.pdf_stat_ready.connect(self._on_pdf_stat)
         self.emitter.pdf_stat_failed.connect(self._on_pdf_stat_failed)
         self.emitter.img_est_ready.connect(self._on_img_est)
+        self.emitter.update_ready.connect(self._on_update)
 
         self.runner = EncodeRunner(self)
         self.runner.progress.connect(self._on_progress)
@@ -362,6 +372,74 @@ class MainWindow(QMainWindow):
         # 上次进程被强杀（关窗口时正好卡在引擎里、任务管理器结束进程、崩溃）会留下
         # 整份帧序列，用户下次打开时自动扫掉，别让几十 GB 悄悄占着盘
         QTimer.singleShot(1500, self._sweep_orphans)
+        # 检查更新排在这两个后面：先把界面、环境、临时目录都安顿好，
+        # 再让它在后台悄悄跑。启动那几百毫秒里任何等待都会让用户觉得「卡」
+        QTimer.singleShot(2200, self._check_update)
+
+    # ============================================================== 检查更新
+    def _check_update(self, force: bool = False) -> None:
+        """起个后台线程问 GitHub，结果回到主线程再动界面。
+
+        联网检查绝不能同步做：GitHub 在国内经常要等到超时，3 秒的等待
+        摊在启动路径上，用户看到的就是一个白窗口。
+        """
+        if not force and not updater.auto_enabled():
+            return
+
+        def job() -> None:
+            self.emitter.update_ready.emit(updater.fetch_latest())
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _on_update(self, rel) -> None:
+        """拿到结果。None 表示没网 / 没发过 release —— 什么都不做。"""
+        if rel is None:
+            return
+        if not updater.is_newer(rel.version, updater.parse_version(APP_VERSION)):
+            return
+        self._update_url = rel.url
+        self.ver.setText(f"{APP_VERSION} → {rel.tag}")
+        self.ver.setProperty("hasUpdate", True)
+        self.ver.style().unpolish(self.ver)
+        self.ver.style().polish(self.ver)
+        # tooltip 顺带带一行 release 标题：不用点进去就知道这一版改了什么
+        note = (rel.notes or "").strip().splitlines()
+        head = note[0].strip() if note else ""
+        tip = i18n.tr("发现新版本 {}，点击打开下载页").format(rel.tag)
+        self.ver.setToolTip(f"{tip}\n{head}" if head else tip)
+
+    def _open_release(self) -> None:
+        """点版本号：有新版就跳那一版，没有就跳 release 列表。"""
+        url = getattr(self, "_update_url", "") or updater.RELEASES_URL
+        QDesktopServices.openUrl(QUrl(url))
+
+    def _update_menu(self, pos) -> None:
+        """右键版本号：手动查一次，或者关掉自动检查。"""
+        menu = QMenu(self)
+        menu.addAction(i18n.tr("立即检查更新"), self._manual_check)
+        act = menu.addAction(i18n.tr("启动时自动检查更新"), self._toggle_auto_update)
+        act.setCheckable(True)
+        act.setChecked(updater.auto_enabled())
+        menu.exec(self.ver.mapToGlobal(pos))
+
+    def _manual_check(self) -> None:
+        """手动那次要让用户看到结果：点了半天没反应，会以为是坏的。"""
+        self.ver.setText(i18n.tr("检查中…"))
+        self.ver.setProperty("hasUpdate", False)
+        self.ver.style().unpolish(self.ver)
+        self.ver.style().polish(self.ver)
+        QTimer.singleShot(120, lambda: self._check_update(force=True))
+        QTimer.singleShot(3600, self._manual_check_done)
+
+    def _manual_check_done(self) -> None:
+        """3.6 秒后还停在「检查中…」，就当作没有新版或没连上。"""
+        if self.ver.text() != i18n.tr("检查中…"):
+            return
+        self.ver.setText(APP_VERSION)
+        self.ver.setToolTip(i18n.tr("已是最新版本，或暂时连不上 GitHub"))
+
+    def _toggle_auto_update(self) -> None:
+        updater.set_auto(not updater.auto_enabled())
 
     def _sweep_orphans(self) -> None:
         """清理系统临时目录里上次遗留的帧序列。
@@ -397,8 +475,17 @@ class MainWindow(QMainWindow):
         logo.setPixmap(icons.logo_pixmap(18))
         title = QLabel(APP_TITLE)
         title.setObjectName("title")
-        ver = QLabel(APP_VERSION)
-        ver.setObjectName("version")
+        # 版本号做成按钮：有新版时它变成「v0.8.1 → v0.8.2」并变绿，点一下
+        # 直接开下载页；右键能手动查一次，也能把自动检查关掉
+        self.ver = QPushButton(APP_VERSION)
+        self.ver.setObjectName("version")
+        self.ver.setCursor(Qt.PointingHandCursor)
+        self.ver.setFlat(True)
+        self.ver.setProperty("hasUpdate", False)
+        self.ver.setToolTip(i18n.tr("点击查看发布页面，右键可检查更新"))
+        self.ver.clicked.connect(self._open_release)
+        self.ver.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.ver.customContextMenuRequested.connect(self._update_menu)
 
         self.badge = QPushButton("环境检测中…")
         self.badge.setObjectName("link")
@@ -407,7 +494,7 @@ class MainWindow(QMainWindow):
 
         hl.addWidget(logo)
         hl.addWidget(title)
-        hl.addWidget(ver)
+        hl.addWidget(self.ver)
         hl.addStretch(1)
         hl.addWidget(self.badge)
         root.addWidget(header)
