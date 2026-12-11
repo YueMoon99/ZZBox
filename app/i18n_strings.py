@@ -970,9 +970,62 @@ STRINGS: dict[str, str] = {
         "Click to open the release page; right-click to check for updates",
     "发现新版本 {}，点击打开下载页":
         "Version {} is available — click to open the download page",
+    "{} → {} · 有新版本": "{} → {} · update available",
     "立即检查更新": "Check for updates now",
     "启动时自动检查更新": "Check for updates on startup",
+    "★ 去 GitHub 点个星": "★ Star on GitHub",
+    "打开项目主页。觉得好用就顺手点个 Star，不用注册也能看":
+        "Open the project page. If it's useful, a star is the cheapest thank-you "
+        "— you don't need an account just to look",
     "检查中…": "Checking…",
     "已是最新版本，或暂时连不上 GitHub":
         "Already up to date, or GitHub is unreachable right now",
+
+    # ------------------------------------------------------------ 帮助与多显卡
+    "使用说明与联系作者": "How to use · contact",
+    "一分钟上手": "Quick start",
+    "视频：拖进来 → 选编码器和画质 → 开始压制，一批文件可以混着跑。":
+        "Video: drop files in, pick encoder and quality, hit start — "
+        "a batch can even mix encoders.",
+    "图片：批量压缩、转格式，或者直接用 AI 放大。":
+        "Images: batch compress, convert, or upscale with AI.",
+    "PDF：拖入 PDF 或图片，按页排序后导出。":
+        "PDF: drop a PDF or images, sort the pages, export.",
+    "实况图：一张照片 + 一段视频，合成手机相册认得的实况照片。":
+        "Live photo: one picture + one clip becomes a live photo your gallery accepts.",
+    "编码器怎么选": "Which encoder",
+    "H.264：什么设备都能播，同画质体积最大。":
+        "H.264: plays on anything, biggest file at the same quality.",
+    "HEVC：同画质约为 H.264 的 88%，近几年的手机电脑都支持。":
+        "HEVC: about 88% of H.264's size; recent phones and PCs handle it.",
+    "AV1：最省空间，但老设备播不了。":
+        "AV1: smallest files, but older devices can't play it.",
+    "没有独显也能用：N 卡走 NVENC，A 卡走 AMF，英特尔走 QSV，"
+    "这些都不可用时自动改用 CPU（x264 / x265），慢一些但一定出片。":
+        "No discrete GPU is fine too: NVIDIA runs NVENC, AMD runs AMF, Intel runs "
+        "QSV, and if none of them work it falls back to CPU (x264 / x265) — "
+        "slower, but it always ships.",
+    "注意事项": "Things to watch",
+    "实况图的视频轨只认 H.264，选了别的会自动换回 H.264。":
+        "Live photos only accept H.264 on the video track; other picks switch back.",
+    "HDR 素材在部分编码器上会转成 SDR，开始前顶部会提示。":
+        "HDR footage becomes SDR on some encoders — the header warns you first.",
+    "AI 增强依赖 bin/ai 里的引擎，缺失时只有这一页不可用，压制不受影响。":
+        "AI enhancement needs the engines in bin/ai; without them only that page "
+        "is unavailable.",
+    "压大文件时临时目录要留几 GB 空间，处理中别强行关机。":
+        "Leave a few GB free for temp files, and don't force-shutdown mid-run.",
+    "关掉窗口不会中断任务，进度在托盘图标上。":
+        "Closing the window won't stop the job — progress stays on the tray icon.",
+    "联系作者": "Contact",
+    "由 舟午YueMoon 开发。": "Made by 舟午YueMoon.",
+    "如果你有任何建议、遇到了 BUG，或者单纯想催更，欢迎在 B站/Youtube 相关视频的评论区告诉我！":
+        "Suggestions, bugs, or just want to nudge an update? Leave a comment under "
+        "the related video on Bilibili / YouTube.",
+    "{}｜{} 编码｜点击查看环境自检":
+        "{} · {} encoding · click for the environment check",
+    "{} · {} 编码": "{} · {} encoding",
+    "仅 CPU": "CPU only",
+    "CPU 编码": "CPU encoding",
+    "没有可用编码器": "No usable encoder",
 }

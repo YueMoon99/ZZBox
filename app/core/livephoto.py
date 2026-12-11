@@ -32,6 +32,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from app.core import codec
 from app.core.encoder import EncCaps, tonemap_chain
 from app.core.media import MediaInfo
 from app.core.runner import EncodeRunner
@@ -225,6 +226,7 @@ def build_video_cmd(
     *,
     nvenc: bool = True,
     caps: EncCaps | None = None,
+    backend: str = "",
 ) -> tuple[list[str], Path, list[str]]:
     """截取区间 → H.264 MP4（实况图唯一认的编码）。
 
@@ -239,6 +241,8 @@ def build_video_cmd(
     start, dur = s.trim_seconds(media)
     cq = QUALITY_CQ.get(s.quality, 16)
     warnings: list[str] = []
+    # backend 显式给了就听它的；没给时沿用旧的 nvenc 布尔（老调用方 / 测试）
+    be = codec.normalize(backend) if backend else ("nvenc" if nvenc else "cpu")
 
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-nostdin"]
     # -ss 放 -i 前面：先跳到最近的关键帧再解码丢弃到入点，比从头解码快得多。
@@ -250,17 +254,15 @@ def build_video_cmd(
 
     cmd += ["-map", "0:V:0", "-map_metadata", "-1"]
 
-    if nvenc:
-        cmd += ["-c:v", "h264_nvenc"]
-        if caps.advanced:
-            cmd += ["-preset", "p6", "-tune", "hq"]
-        cmd += ["-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
-        if caps.advanced:
-            cmd += ["-spatial-aq", "1", "-aq-strength", "8", "-multipass", "qres"]
-    else:
-        # 没有 NVENC 的机器也得能出片：x264 的 crf 与上面的 cq 大致对应，
-        # 短视频用 veryfast 就够，画质几乎一样
-        cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", str(max(12, cq - 2))]
+    # 实况图只认 H.264：这里固定走 h264，但后端可以是 NVENC / AMF / QSV / x264
+    cmd += codec.video_args_q(
+        be,
+        "h264",
+        mode="crf",
+        q=cq,
+        bitrate_kbps=0,
+        advanced=caps.advanced,
+    )
 
     filters: list[str] = []
     cw, ch = canvas_size(media, s)

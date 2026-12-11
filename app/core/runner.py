@@ -135,6 +135,12 @@ class EncodeRunner(QObject):
             return "该显卡不支持 B 帧参考（Pascal 及更早的 NVENC）"
         if "nothing was written into output file" in low:
             return "编码器没有产出画面，显卡可能不支持该格式或分辨率"
+        # A 卡 AMF：驱动没装好 / 显卡太老不支持这个编码器，报错都是这一串
+        if "amf" in low and ("failed" in low or "not supported" in low):
+            return "AMD 显卡的 AMF 编码器初始化失败，请更新显卡驱动后重试，或改用 CPU 编码"
+        # 英特尔 QSV：MFX session 建不起来，多半是驱动或核显不支持该格式
+        if "mfx session" in low or "error initializing an internal mfx" in low:
+            return "英特尔 QSV 初始化失败，请更新核显驱动，或改用 CPU 编码"
         # 4:2:2 / 4:4:4 或者缺色彩标签的素材，zscale 会以这句失败
         if "no path between colorspaces" in low:
             return "色彩格式无法转换（源素材的色度抽样或色彩标签异常）"

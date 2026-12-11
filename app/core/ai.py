@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from app.core import codec
 from app.core.media import MediaInfo
 from app.core.probe import app_root
 
@@ -170,6 +171,10 @@ class AiSettings:
     model: str = DEFAULT_MODEL  # MODELS 的键
     interp: int = 1             # 1=不补帧；2/4 = 帧率倍数
     encoder: str = "hevc"
+    # 编码后端：nvenc / amf / qsv / cpu，由环境探测决定，界面在收参数时填
+    backend: str = "nvenc"
+    # 当前后端能不能吃完整参数集（老卡 / 老驱动上只能退最小集）
+    advanced: bool = True
     # 增强过的画面不该再被码率糟蹋一次：CRF 18 折算成 hevc 的 cq 21，
     # 比原来的 25 高出一档，代价是文件大约 2 倍。
     crf: int = 18
@@ -187,10 +192,8 @@ class AiSettings:
         return self.interp > 1
 
     def crf_to_cq(self) -> int:
-        # 与 encoder.py 同一套校准，AI 页单独持有是为了不引入循环依赖
-        from app.core.encoder import CQ_OFFSET
-
-        return max(1, min(51, self.crf + CQ_OFFSET.get(self.encoder, 3)))
+        # 与 encoder.py 同一套换算表，AI 页单独持有是为了不引入循环依赖
+        return codec.quality_value(self.backend, self.encoder, self.crf)
 
 
 # 「显存够不够」判定用的宽松倍数。档位标称面积（8G 档 8.29 MP）是个保守值：
@@ -751,9 +754,6 @@ def build_plan(
     if sharp:
         vf += "," + sharp
 
-    enc = {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}.get(
-        s.encoder, "hevc_nvenc"
-    )
     mux = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-nostdin",
         "-framerate", f"{plan.fps:.6f}", "-start_number", "1",
@@ -764,7 +764,16 @@ def build_plan(
     if audio_args:
         mux += ["-map", "1:a?"]
     mux += ["-vf", vf]
-    mux += ["-c:v", enc, "-preset", "p6", "-tune", "hq"]
+    # 编码器与质量参数按后端生成：NVENC 的 -cq、AMF 的 CQP、QSV 的
+    # global_quality、x264/x265 的 -crf 互不通用，写错就是初始化失败。
+    mux += codec.video_args(
+        s.backend,
+        s.encoder,
+        mode="crf",
+        crf=s.crf,
+        bitrate_kbps=0,
+        advanced=s.advanced,
+    )
     # 关键：输入是 RGB 的 PNG 序列，不写 -pix_fmt 的话 ffmpeg 会自动协商成
     # HEVC Rext + gbrp —— 文件能播，但播放器按 YUV 解释三个平面，画面整体绿配品红。
     mux += ["-pix_fmt", "yuv420p"]
@@ -775,9 +784,8 @@ def build_plan(
         "-color_primaries", "bt709" if cm == "bt709" else "smpte170m",
         "-color_trc", "bt709" if cm == "bt709" else "smpte170m",
     ]  # fmt: skip
-    mux += ["-rc", "vbr", "-cq", str(s.crf_to_cq()), "-b:v", "0"]
-    if s.encoder in ("h264", "hevc"):
-        mux += ["-spatial-aq", "1", "-aq-strength", "8", "-rc-lookahead", "20"]
+    if s.encoder == "hevc" and s.container in ("mp4", "mov"):
+        mux += ["-tag:v", "hvc1"]
     if s.encoder == "hevc" and s.container in ("mp4", "mov"):
         mux += ["-tag:v", "hvc1"]
     mux += audio_args

@@ -72,7 +72,24 @@ def _selftest() -> int:
 
     import shutil
 
-    from app.core.encoder import EncodeSettings, build_command, make_output_path  # noqa: PLC0415
+    # 自检里所有子进程都走这里。stdin 必须指向 DEVNULL：ffmpeg 会读键盘，
+    # 一旦继承到一个已关闭/无主的句柄，它会当成「用户按了退出」立刻收场
+    # （0xC000013A），表现就是自检偶发「图片压缩失败 rc=3221225786」。
+    # 同一个原因也会落到实况图那几条命令上 —— 与其猜，不如一开始就别传。
+    _CNW = 0x08000000 if sys.platform == "win32" else 0
+
+    def _run(cmd, **kw):
+        kw.setdefault("capture_output", True)
+        return subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, creationflags=_CNW, **kw
+        )
+
+    from app.core.encoder import (  # noqa: PLC0415
+        EncCaps,
+        EncodeSettings,
+        build_command,
+        make_output_path,
+    )
     from app.core.media import probe_media  # noqa: PLC0415
     from app.core.probe import probe_environment  # noqa: PLC0415
 
@@ -117,14 +134,13 @@ def _selftest() -> int:
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
     src = work / "in.mp4"
-    create = subprocess.run(
+    create = _run(
         [
             env.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=3",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
             "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(src),
         ],
-        capture_output=True,
     )
     if create.returncode != 0 or not src.exists():
         say("FAIL 生成测试素材失败: " + create.stderr.decode("utf-8", "replace")[-300:])
@@ -132,11 +148,25 @@ def _selftest() -> int:
     else:
         media = probe_media(src)
         say(f"source = {media.resolution_text} {media.duration_text} {media.vcodec}")
-        st = EncodeSettings(encoder="hevc", mode="crf", crf=22, scale_percent=50)
+        hevc = env.encoder("hevc")
+        codec_backend = env.backend_of("hevc")
+        st = EncodeSettings(
+            encoder="hevc",
+            mode="crf",
+            crf=22,
+            scale_percent=50,
+            backend=env.backend_of("hevc"),
+        )
         out = make_output_path(src, st, st.encoder)
-        res = build_command(media, st, env.ffmpeg, out)
+        caps = EncCaps(
+            bit10=hevc.bit10 if hevc else True,
+            bframes=hevc.bframes if hevc else True,
+            tonemap=env.tonemap,
+            advanced=hevc.advanced if hevc else True,
+        )
+        res = build_command(media, st, env.ffmpeg, out, caps=caps)
         rt = time.time()
-        proc = subprocess.run(res.cmd, capture_output=True)
+        proc = _run(res.cmd)
         cost = time.time() - rt
         if proc.returncode != 0 or not out.exists():
             say("FAIL 编码失败 rc=%d: %s" % (proc.returncode, proc.stderr.decode("utf-8", "replace")[-500:]))
@@ -154,7 +184,7 @@ def _selftest() -> int:
                 say(f"FAIL 编码格式不符 实际 {om.vcodec}")
                 ok = False
             else:
-                say(f"PASS 50% 缩放 + HEVC NVENC 正常，用时 {cost:.1f}s")
+                say(f"PASS 50% 缩放 + HEVC（{codec_backend}）正常，用时 {cost:.1f}s")
 
     # ---- 图片管线：压缩与超分各出一张
     # 冻结环境里最容易翻车的是引擎与 ffmpeg 的路径解析，所以这段不跳过
@@ -168,19 +198,18 @@ def _selftest() -> int:
     def run_steps(steps: list[list[str]]) -> tuple[int, str]:
         """按顺序跑命令链，第一处非零退出就返回。"""
         for cmd in steps:
-            proc = subprocess.run(cmd, capture_output=True)
+            proc = _run(cmd)
             if proc.returncode != 0:
                 return proc.returncode, proc.stderr.decode("utf-8", "replace")[-500:]
         return 0, ""
 
     pic = work / "in.png"
-    made = subprocess.run(
+    made = _run(
         [
             env.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "testsrc2=size=800x600:rate=1",
             "-frames:v", "1", str(pic),
         ],
-        capture_output=True,
     )  # fmt: skip
     info = None
     if made.returncode != 0 or not pic.exists():
@@ -347,8 +376,8 @@ def _selftest() -> int:
             )
             pcmd, _ = build_photo_cmd(pic, vw, vh, "crop", env.ffmpeg, lp_photo)
             vcmd, _, _ = build_video_cmd(lm, ls, env.ffmpeg, lp_video)
-            rc1 = subprocess.run(pcmd, capture_output=True).returncode
-            r2 = subprocess.run(vcmd, capture_output=True)
+            rc1 = _run(pcmd).returncode
+            r2 = _run(vcmd)
             rc2 = r2.returncode
             if rc1 != 0 or rc2 != 0:
                 say(f"FAIL 实况图素材生成失败 rc={rc1}/{rc2}")
@@ -368,11 +397,10 @@ def _selftest() -> int:
                     inner = extract_video(
                         lp_out, lwork / "live_inner.mp4", st_info["primary_len"]
                     )
-                    probe = subprocess.run(
+                    probe = _run(
                         [env.ffprobe, "-v", "error", "-select_streams", "v:0",
                          "-show_entries", "stream=codec_name,width,height",
                          "-of", "csv=p=0", str(inner)],
-                        capture_output=True,
                         text=True,
                         encoding="utf-8",
                         errors="replace",

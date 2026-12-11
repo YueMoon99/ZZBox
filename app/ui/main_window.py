@@ -38,11 +38,13 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSpinBox,
     QStackedWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
 from app import i18n
+from app.core import codec
 from app.core.ai import (
     DEFAULT_MODEL,
     MODELS,
@@ -140,7 +142,33 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.8.1"
+APP_VERSION = "v0.9.0"
+
+# 厂商 → 顶栏状态灯的配色。绿=绿厂，红=A 卡，蓝=英特尔（含核显）
+VENDOR_COLOR = {
+    "nvidia": (style.OK_COLOR, "#16352c"),
+    "amd": (style.ERR_COLOR, "#3d2222"),
+    "intel": (style.BLUE_LIGHT, "#1a2a3d"),
+}
+CPU_COLOR = (style.DIM, "#26262b")
+
+
+def _short_gpu(name: str) -> str:
+    """顶栏地方小，去掉厂商前缀，只留型号。"""
+    s = (name or "").strip()
+    for pre in ("NVIDIA ", "GeForce ", "AMD ", "Intel(R) ", "Intel ", "(R)", "(TM)"):
+        s = s.replace(pre, "")
+    return " ".join(s.split()) or name
+
+# 作者信息。帮助弹窗与 README 用的是同一份，改一处就够
+AUTHOR_LINES = (
+    "由 舟午YueMoon 开发。",
+    "如果你有任何建议、遇到了 BUG，或者单纯想催更，欢迎在 B站/Youtube 相关视频的评论区告诉我！",
+    "博客：http://yuemoon.vip/",
+    "GitHub：@YueMoon99",
+    "B站：UID223633562",
+    "YouTube：@YueMoon99",
+)
 
 VIDEO_EXT = {
     ".mp4", ".mkv", ".mov", ".avi", ".flv", ".wmv", ".webm", ".ts", ".m4v",
@@ -398,7 +426,11 @@ class MainWindow(QMainWindow):
         if not updater.is_newer(rel.version, updater.parse_version(APP_VERSION)):
             return
         self._update_url = rel.url
-        self.ver.setText(f"{APP_VERSION} → {rel.tag}")
+        # 「→ vX」单独放着，第一次见的人会以为是两个版本号并列，看不出在说什么。
+        # 补一句「有新版本」把状态说白，按钮本来就是可点的，后半句才有人敢点。
+        self.ver.setText(
+            i18n.tr("{} → {} · 有新版本").format(APP_VERSION, rel.tag)
+        )
         self.ver.setProperty("hasUpdate", True)
         self.ver.style().unpolish(self.ver)
         self.ver.style().polish(self.ver)
@@ -412,6 +444,10 @@ class MainWindow(QMainWindow):
         """点版本号：有新版就跳那一版，没有就跳 release 列表。"""
         url = getattr(self, "_update_url", "") or updater.RELEASES_URL
         QDesktopServices.openUrl(QUrl(url))
+
+    def _open_project(self) -> None:
+        """点个星：开仓库首页（Star 按钮就在页面右上角）。"""
+        QDesktopServices.openUrl(QUrl(updater.PROJECT_URL))
 
     def _update_menu(self, pos) -> None:
         """右键版本号：手动查一次，或者关掉自动检查。"""
@@ -475,7 +511,7 @@ class MainWindow(QMainWindow):
         logo.setPixmap(icons.logo_pixmap(18))
         title = QLabel(APP_TITLE)
         title.setObjectName("title")
-        # 版本号做成按钮：有新版时它变成「v0.8.1 → v0.8.2」并变绿，点一下
+        # 版本号做成按钮：有新版时它变成「v0.9.0 → v0.9.1」并变绿，点一下
         # 直接开下载页；右键能手动查一次，也能把自动检查关掉
         self.ver = QPushButton(APP_VERSION)
         self.ver.setObjectName("version")
@@ -492,11 +528,34 @@ class MainWindow(QMainWindow):
         self.badge.setCursor(Qt.PointingHandCursor)
         self.badge.clicked.connect(self._show_env)
 
+        # 顶栏最右边的问号：编码器怎么选、什么情况下会掉画质、出问题找谁。
+        # 做得小、颜色暗，需要的人会找到，不需要的人不会被它打断。
+        self.help_btn = QPushButton("?")
+        self.help_btn.setObjectName("help")
+        self.help_btn.setFixedSize(18, 18)
+        self.help_btn.setCursor(Qt.PointingHandCursor)
+        self.help_btn.setToolTip(i18n.tr("使用说明与联系作者"))
+        self.help_btn.clicked.connect(self._show_help)
+
+        # 点个星：绿色版没有安装量统计，点星是唯一能让作者知道「有人真的在用」
+        # 的信号。放在版本号旁边而不是弹窗里 —— 弹窗要等用户干完活才看得见，
+        # 而这里每次开窗都在，想要就点，不想要也不过是两个字。
+        self.star = QPushButton(i18n.tr("★ 去 GitHub 点个星"))
+        self.star.setObjectName("star")
+        self.star.setCursor(Qt.PointingHandCursor)
+        self.star.setFlat(True)
+        self.star.setToolTip(
+            i18n.tr("打开项目主页。觉得好用就顺手点个 Star，不用注册也能看")
+        )
+        self.star.clicked.connect(self._open_project)
+
         hl.addWidget(logo)
         hl.addWidget(title)
         hl.addWidget(self.ver)
+        hl.addWidget(self.star)
         hl.addStretch(1)
         hl.addWidget(self.badge)
+        hl.addWidget(self.help_btn)
         root.addWidget(header)
 
         # ---- 主体 ----
@@ -3092,25 +3151,49 @@ class MainWindow(QMainWindow):
             self._sync_tray()
             QMessageBox.critical(self, "缺少组件", info.error or "找不到 ffmpeg.exe")
             return
-        if not info.gpu_name:
-            self._set_badge("未检测到 NVIDIA 显卡", style.WARN_COLOR, "#3d2f1f")
-        else:
-            names = [e.label for e in info.encoders if e.available]
-            short = info.gpu_name.replace("NVIDIA ", "").replace("GeForce ", "")
+        names = [e.label for e in info.encoders if e.available]
+        if info.gpu_name:
+            short = _short_gpu(info.gpu_name)
+            color, bg = VENDOR_COLOR.get(info.gpu_vendor, VENDOR_COLOR["nvidia"])
             if names:
-                self._set_badge(f"{short} · {'/'.join(names)} 就绪", style.OK_COLOR, "#16352c")
+                self._set_badge(f"{short} · {'/'.join(names)} 就绪", color, bg)
             else:
                 self._set_badge(f"{short} · 无可用编码器", style.ERR_COLOR, "#3d2222")
+        else:
+            # 没有独显不等于不能干活：FFmpeg 自带 x264/x265，只是慢
+            if names:
+                self._set_badge(f"CPU 编码 · {'/'.join(names)} 就绪", *CPU_COLOR)
+            else:
+                self._set_badge("没有可用编码器", style.ERR_COLOR, "#3d2222")
+
+        be = info.backend_of("hevc")
+        self.badge.setToolTip(
+            i18n.tr("{}｜{} 编码｜点击查看环境自检").format(
+                info.gpu_name or i18n.tr("仅 CPU"), codec.BACKEND_LABEL.get(be, be)
+            )
+        )
 
         for e in info.encoders:
             self.enc_chips.set_available(e.key, e.available, e.reason)
             self.ai_enc_chips.set_available(e.key, e.available, e.reason)
+            self._tag_encoder_chip(e)
         if not any(e.available for e in info.encoders):
             self.btn_start.setEnabled(False)
         # AI 引擎缺失不算环境错误：普通压制照样能用，只把增强页标出来
         self.engines = detect_engines()
         self._refresh_ai()
         self._sync_tray()
+
+    def _tag_encoder_chip(self, e) -> None:
+        """把「这个编码器实际用的是哪块硬件」写进胶囊的悬停提示。"""
+        if not e.available:
+            return
+        be = codec.BACKEND_LABEL.get(e.backend, e.backend)
+        tip = i18n.tr("{} · {} 编码").format(e.name, be)
+        for row in (getattr(self, "enc_chips", None), getattr(self, "ai_enc_chips", None)):
+            btn = row.button(e.key) if row is not None else None
+            if btn is not None:
+                btn.setToolTip(tip)
 
     def _set_badge(self, text: str, color: str, bg: str) -> None:
         self.badge.setText(text)
@@ -3123,17 +3206,24 @@ class MainWindow(QMainWindow):
         if not self.env:
             return
         info = self.env
+        vendor = {"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}.get(
+            info.gpu_vendor, "未检测到"
+        )
         lines = [
             f"FFmpeg：{info.ffmpeg_version or '未知'}",
             f"路径：{info.ffmpeg}",
-            f"显卡：{info.gpu_name or '未检测到'}",
+            f"显卡：{info.gpu_name or '未检测到'}（{vendor}）",
             f"驱动：{info.driver or '未知'}"
             + (f"　显存 {info.vram_mb} MB" if info.vram_mb else ""),
+            f"编码后端：{codec.BACKEND_LABEL.get(info.backend_of('hevc'), 'CPU')}",
             "",
         ]
         for e in info.encoders:
             mark = "可用" if e.available else f"不可用（{e.reason}）"
-            lines.append(f"{e.label}（{e.name}）：{mark}")
+            be = codec.BACKEND_LABEL.get(e.backend, e.backend)
+            lines.append(f"{e.label}（{e.name} · {be}）：{mark}")
+        if len(info.gpu_list) > 1:
+            lines += ["", "全部显卡："] + [f"· {n}" for n in info.gpu_list]
 
         dlg = QDialog(self)
         dlg.setWindowTitle("环境自检")
@@ -3158,6 +3248,88 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(btn_copy)
         btn_row.addWidget(btn_close)
         lay.addLayout(btn_row)
+        dlg.exec()
+
+    # ------------------------------------------------------------ 帮助
+    _HELP = (
+        ("一分钟上手", [
+            "视频：拖进来 → 选编码器和画质 → 开始压制，一批文件可以混着跑。",
+            "图片：批量压缩、转格式，或者直接用 AI 放大。",
+            "PDF：拖入 PDF 或图片，按页排序后导出。",
+            "实况图：一张照片 + 一段视频，合成手机相册认得的实况照片。",
+        ]),
+        ("编码器怎么选", [
+            "H.264：什么设备都能播，同画质体积最大。",
+            "HEVC：同画质约为 H.264 的 88%，近几年的手机电脑都支持。",
+            "AV1：最省空间，但老设备播不了。",
+            "没有独显也能用：N 卡走 NVENC，A 卡走 AMF，英特尔走 QSV，"
+            "这些都不可用时自动改用 CPU（x264 / x265），慢一些但一定出片。",
+        ]),
+        ("注意事项", [
+            "实况图的视频轨只认 H.264，选了别的会自动换回 H.264。",
+            "HDR 素材在部分编码器上会转成 SDR，开始前顶部会提示。",
+            "AI 增强依赖 bin/ai 里的引擎，缺失时只有这一页不可用，压制不受影响。",
+            "压大文件时临时目录要留几 GB 空间，处理中别强行关机。",
+            "关掉窗口不会中断任务，进度在托盘图标上。",
+        ]),
+    )
+
+    def _show_help(self) -> None:
+        parts = [f"<h3>{i18n.tr('使用说明与联系作者')}</h3>"]
+        for head, items in self._HELP:
+            parts.append(f"<p><b>{i18n.tr(head)}</b></p><ul>")
+            parts += [f"<li>{i18n.tr(x)}</li>" for x in items]
+            parts.append("</ul>")
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(i18n.tr("使用说明与联系作者"))
+        dlg.resize(560, 560)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 14, 14, 12)
+        lay.setSpacing(10)
+        view = QTextBrowser()
+        view.setOpenExternalLinks(True)
+        view.setFrameShape(QFrame.NoFrame)
+        view.setStyleSheet(
+            f"QTextBrowser {{ background:{style.SURFACE}; border:1px solid"
+            f" {style.BORDER}; border-radius:8px; padding:8px 12px; }}"
+            f" a {{ color:{style.BLUE_LIGHT}; }}"
+        )
+        view.setHtml("".join(parts))
+        lay.addWidget(view, 1)
+
+        # 作者信息固定在底部：内容再长也不会被滚出视野，谁做的、去哪找人一目了然
+        who = QLabel(
+            f"<p style='margin:0 0 3px 0'><b>{i18n.tr('联系作者')}</b>　"
+            f"{i18n.tr(AUTHOR_LINES[0])}</p>"
+            f"<p style='margin:0 0 3px 0'>{i18n.tr(AUTHOR_LINES[1])}</p>"
+            "<p style='margin:0'>"
+            f"博客 <a href='http://yuemoon.vip/' style='color:{style.BLUE_LIGHT}'>"
+            "yuemoon.vip</a>　"
+            f"GitHub <a href='https://github.com/YueMoon99' style='color:{style.BLUE_LIGHT}'>"
+            "@YueMoon99</a>　"
+            f"B站 <a href='https://space.bilibili.com/223633562' style='color:{style.BLUE_LIGHT}'>"
+            "UID223633562</a>　"
+            f"YouTube <a href='https://www.youtube.com/@YueMoon99' style='color:{style.BLUE_LIGHT}'>"
+            "@YueMoon99</a>"
+            "</p>"
+        )
+        who.setOpenExternalLinks(True)
+        who.setWordWrap(True)
+        who.setTextFormat(Qt.RichText)
+        who.setStyleSheet(
+            f"QLabel {{ color:{style.MUTED}; font-size:11px;"
+            f" background:{style.HEADER}; border:1px solid {style.BORDER};"
+            " border-radius:8px; padding:8px 12px; }"
+        )
+        lay.addWidget(who)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn = QPushButton("关闭")
+        btn.clicked.connect(dlg.accept)
+        row.addWidget(btn)
+        lay.addLayout(row)
         dlg.exec()
 
     # ============================================================ 文件
@@ -3640,6 +3812,7 @@ class MainWindow(QMainWindow):
         enc = self.enc_chips.value() or "hevc"
         return EncodeSettings(
             encoder=enc,
+            backend=self.env.backend_of(enc) if self.env else "nvenc",
             mode=self.mode_chips.value() or "crf",
             crf=self.crf_slider.value(),
             bitrate_kbps=self.br_spin.value(),
@@ -3653,11 +3826,14 @@ class MainWindow(QMainWindow):
 
     def _collect_ai(self) -> AiSettings:
         enc = self.ai_enc_chips.value() or "hevc"
+        item = self.env.encoder(enc) if self.env else None
         return AiSettings(
             scale=int(self.ai_scale_chips.value() or "0"),
             model=self.ai_model_chips.value() or DEFAULT_MODEL,
             interp=int(self.ai_interp_chips.value() or "1"),
             encoder=enc,
+            backend=self.env.backend_of(enc) if self.env else "nvenc",
+            advanced=item.advanced if item else True,
             crf=18,
             denoise=int(self.ai_denoise_chips.value() or "0"),
             sharpen=int(self.ai_sharpen_chips.value() or "0"),
@@ -4240,13 +4416,15 @@ class MainWindow(QMainWindow):
             lp.photo, vw, vh, s.fit, self.env.ffmpeg
         )
         enc = self.env.encoder("h264")
-        # 实况图的视频轨只能是 H.264；没有 NVENC 就退回 x264，别让老卡完全没路走
+        # 实况图的视频轨只能是 H.264；这块卡没有硬件 H.264 就退回 CPU 的 x264，
+        # 别让老卡 / A 卡 / 核显完全没路走
         video_cmd, video_tmp, warns = build_video_cmd(
             media,
             s,
             self.env.ffmpeg,
             nvenc=bool(enc and enc.available),
             caps=self._caps("h264"),
+            backend=self.env.backend_of("h264") if enc and enc.available else "cpu",
         )
         target = make_live_output_path(video, s)
         target = self._named_output(target)

@@ -21,6 +21,8 @@ ROW_LINE = "#2e2e37"      # 行分隔线
 OK_COLOR = "#5dcaa5"
 ERR_COLOR = "#f09595"
 WARN_COLOR = "#ef9f27"
+STAR = "#c9a227"          # 顶栏「点个星」：压暗的金，深色底上不刺眼
+STAR_HOVER = "#e8c14a"
 DOT_LOCKED = "#6d6d76"
 
 QSS_TEMPLATE = f"""
@@ -45,6 +47,26 @@ QPushButton#version {{
 QPushButton#version:hover {{ color: {TEXT}; }}
 QPushButton#version[hasUpdate="true"] {{ color: {OK_COLOR}; }}
 QPushButton#version[hasUpdate="true"]:hover {{ color: {OK_COLOR}; }}
+/* 顶栏「点个星」：金色，和版本号同高，不抢标题的注意力 */
+QPushButton#star {{
+    border: none;
+    padding: 0 6px;
+    background: transparent;
+    color: {STAR};
+    font-size: 11px;
+    text-align: left;
+}}
+QPushButton#star:hover {{ color: {STAR_HOVER}; }}
+/* 顶栏问号：一个圆，安静地待在右上角 */
+QPushButton#help {{
+    border: 1px solid {BORDER_STRONG};
+    border-radius: 9px;
+    background: transparent;
+    color: {DIM};
+    font-size: 11px;
+    padding: 0;
+}}
+QPushButton#help:hover {{ color: {TEXT}; border-color: {ACCENT}; }}
 QLabel#hint {{ font-size: 11px; color: {DIM}; }}
 QLabel#alert {{ font-size: 11px; color: {WARN_COLOR}; }}
 QLabel#sectionTitle {{ font-size: 12px; color: {MUTED}; }}

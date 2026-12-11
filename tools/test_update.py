@@ -87,17 +87,20 @@ check("初始不是绿色", win.ver.property("hasUpdate") is False)
 newer = Release(tag="v9.9.9", version=(9, 9, 9), url="https://example.invalid/x",
                 notes="修了一堆东西\n第二行不用管", published="2026-12-11T00:00:00Z")
 win._on_update(newer)
-check("有新版本时显示箭头", win.ver.text() == f"{APP_VERSION} → v9.9.9", win.ver.text())
+check("有新版本时显示箭头 + 有新版本",
+      win.ver.text() == f"{APP_VERSION} → v9.9.9 · 有新版本", win.ver.text())
 check("有新版本时变绿", win.ver.property("hasUpdate") is True)
 check("tooltip 带 release 首行", "修了一堆东西" in win.ver.toolTip(), win.ver.toolTip())
 check("点击跳的是这一版", win._update_url == "https://example.invalid/x")
 
 win._on_update(Release(tag="v0.0.1", version=(0, 0, 1), url="https://example.invalid/old",
                        notes="", published=""))
-check("旧版本不动界面", win.ver.text() == f"{APP_VERSION} → v9.9.9", win.ver.text())
+check("旧版本不动界面", win.ver.text() == f"{APP_VERSION} → v9.9.9 · 有新版本",
+      win.ver.text())
 
 win._on_update(None)
-check("None 不动界面", win.ver.text() == f"{APP_VERSION} → v9.9.9", win.ver.text())
+check("None 不动界面", win.ver.text() == f"{APP_VERSION} → v9.9.9 · 有新版本",
+      win.ver.text())
 
 # 关闭自动检查后，启动路径不该再发请求
 updater.set_auto(False)

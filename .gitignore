@@ -1,0 +1,36 @@
+# ---- 发布包：上传到 GitHub Release，不进仓库 ----
+*.zip
+
+# ---- 构建产物 ----
+build/
+dist/
+_stage/
+ZZBox v*/
+GPU压制 v*/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- FFmpeg 二进制：体积太大（单文件 100 MB+），走 Release 分发，不入库 ----
+bin/
+!bin/.gitkeep
+
+# ---- 测试与调试产物 ----
+_test/
+logs/
+*.log
+tools/_probe_tmp/
+tools/_shots/
+tools/_dbg_*.png
+ui.json
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+desktop.ini

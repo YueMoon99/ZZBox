@@ -34,7 +34,7 @@ TIMEOUT = 3.0
 class Release:
     """一条 release 记录里我们真正会用到的字段。"""
 
-    tag: str                      # v0.8.2
+    tag: str                      # v0.9.0
     version: tuple[int, ...]      # (0, 8, 2)
     url: str                      # 浏览器打开的那个页面
     notes: str                    # release 正文，给 tooltip 用

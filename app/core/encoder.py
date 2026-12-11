@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.core import codec
 from app.core.media import MediaInfo
 
 MP4_AUDIO_OK = {"aac", "mp3", "ac3", "eac3", "alac"}
-ENC_NAME = {"h264": "h264_nvenc", "hevc": "hevc_nvenc", "av1": "av1_nvenc"}
+# 兼容旧调用方：这三个名字是 NVENC 的，正式取名一律走 codec.enc_name()
+ENC_NAME = codec.ENCODERS["nvenc"]
 ENC_EXT_HINT = {"h264": "h264", "hevc": "hevc", "av1": "av1"}
 
 # CRF 与 NVENC CQ 的换算偏移。实测依据（1080p25 实拍素材，30 秒切片，
@@ -18,6 +20,7 @@ ENC_EXT_HINT = {"h264": "h264", "hevc": "hevc", "av1": "av1"}
 #   av1_nvenc  cq34 -> SSIM 0.9892 ≈ 基线，体积 0.89 倍
 # 所以同画质下 CQ 要比 CRF 大 3（AV1 大 9）。旧版用 crf-2，属于反向补偿，
 # 直接导致文件比 CPU 编码大 2 倍以上。
+# 这张表已经搬进 codec._OFFSET（四个后端共用一处），这里只留引用。
 CQ_OFFSET = {"h264": 3, "hevc": 3, "av1": 9}
 
 # 音轨转码目标码率。源音频若是 PCM（工程文件常见，1080p 下可达 2.3 Mbps），
@@ -37,6 +40,8 @@ CRF_BITRATE_STEP = 1.13
 @dataclass
 class EncodeSettings:
     encoder: str = "hevc"
+    # 编码后端：nvenc / amf / qsv / cpu。空值按 NVENC 处理（兼容旧调用）
+    backend: str = "nvenc"
     mode: str = "crf"            # crf | bitrate
     crf: int = 22
     bitrate_kbps: int = 6000
@@ -48,14 +53,12 @@ class EncodeSettings:
     output_dir: str = ""
 
     def crf_to_cq(self) -> int:
-        """CRF 换成 NVENC 的 CQ。
+        """CRF 换成当前后端的质量数字。
 
-        两者不是同一个东西：CRF 是逐帧逐块自适应的感知质量，
-        CQ 只是给编码器的质量提示。实测同数字时 NVENC 体积明显更大，
-        故按编码器分别偏移（数值见 CQ_OFFSET 上方的实测记录）。
+        NVENC 的 CQ、AMF 的 QP、QSV 的 global_quality、x264 的 CRF 各是一把
+        尺子，同数字出来的画质和体积都不一样，换算表见 codec.quality_value()。
         """
-        offset = CQ_OFFSET.get(self.encoder, 3)
-        return max(1, min(51, self.crf + offset))
+        return codec.quality_value(self.backend, self.encoder, self.crf)
 
 
 @dataclass
@@ -81,14 +84,14 @@ TONEMAP_TAIL = (
 )
 TONEMAP_CHAIN = "zscale=t=linear:npl=100," + TONEMAP_TAIL
 
-# NVENC 的硬尺寸边界（NVIDIA 官方能力表）：
-#   H.264 每边上限 4096 —— 5K/8K/全景素材选 H.264 会直接初始化失败，
+# 每边像素上限，默认取 NVENC 的（其余后端见 codec.MAX_DIM）。
+#   H.264 每边 4096 —— 5K/8K/全景素材选 H.264 会直接初始化失败，
 #           报的却是 "Nothing was written into output file"，用户根本看不出原因。
-#   HEVC / AV1 每边上限 8192。
-#   最小边约 144×48，低于它 NVENC 拒绝初始化（缩放到 25% 的小素材会撞上）。
-ENC_MAX_DIM = {"h264": 4096, "hevc": 8192, "av1": 8192}
-ENC_MIN_W = 144
-ENC_MIN_H = 48
+#   HEVC / AV1 每边 8192。
+#   最小边约 144×48，低于它编码器拒绝初始化（缩放到 25% 的小素材会撞上）。
+ENC_MAX_DIM = codec.MAX_DIM["nvenc"]
+ENC_MIN_W = codec.MIN_W
+ENC_MIN_H = codec.MIN_H
 ENC_LABEL = {"h264": "H.264", "hevc": "HEVC", "av1": "AV1"}
 
 # 每个编码器能封装的容器。导出对话框的「保存类型」就照这张表裁，
@@ -180,7 +183,7 @@ def target_plan(media: MediaInfo, s: EncodeSettings) -> tuple[int, int, str]:
     if not w or not h:
         return 0, 0, ""
 
-    cap = ENC_MAX_DIM.get(s.encoder, 8192)
+    cap = codec.max_dim(s.backend, s.encoder)
     if w > cap or h > cap:
         f = min(cap / w, cap / h)
         nw, nh = _even(w * f), _even(h * f)
@@ -193,12 +196,12 @@ def target_plan(media: MediaInfo, s: EncodeSettings) -> tuple[int, int, str]:
     if w < ENC_MIN_W or h < ENC_MIN_H:
         sw, sh = media.display_width, media.display_height
         if sw >= ENC_MIN_W and sh >= ENC_MIN_H:
-            note = f"目标 {w}×{h} 小于显卡最小尺寸 {ENC_MIN_W}×{ENC_MIN_H}，已按原尺寸输出"
+            note = f"目标 {w}×{h} 小于编码器最小尺寸 {ENC_MIN_W}×{ENC_MIN_H}，已按原尺寸输出"
             return sw - sw % 2, sh - sh % 2, note
-        # 素材本身就比下限还小，只能往上放大 —— 否则 NVENC 连初始化都不做
+        # 素材本身就比下限还小，只能往上放大 —— 否则编码器连初始化都不做
         f = max(ENC_MIN_W / max(sw, 1), ENC_MIN_H / max(sh, 1))
         nw, nh = _even(sw * f), _even(sh * f)
-        note = f"分辨率 {sw}×{sh} 低于显卡最小尺寸，已放大到 {nw}×{nh} 后编码"
+        note = f"分辨率 {sw}×{sh} 低于编码器最小尺寸，已放大到 {nw}×{nh} 后编码"
         return nw, nh, note
 
     return w, h, ""
@@ -213,7 +216,9 @@ def make_output_path(src: Path, s: EncodeSettings, enc: str) -> Path:
     out_dir = Path(s.output_dir) if s.output_dir else src.parent
     tag = {"h264": "h264", "hevc": "hevc", "av1": "av1"}.get(enc, enc)
     ext = s.container
-    base = f"{src.stem}_{tag}_gpu"
+    # 后缀写清是谁压的：CPU 压出来的片子叫 _gpu 会让人以为软件认错了硬件
+    who = "cpu" if codec.normalize(s.backend) == "cpu" else "gpu"
+    base = f"{src.stem}_{tag}_{who}"
     candidate = out_dir / f"{base}.{ext}"
     n = 1
     while candidate.exists():
@@ -268,6 +273,7 @@ def estimate_output_bytes(media: MediaInfo, s: EncodeSettings) -> int:
         bpp = BPP_AT_CRF26.get(s.encoder, 0.157) * CRF_BITRATE_STEP ** (26 - s.crf)
         bpp = max(0.01, min(1.5, bpp))
         v_kbps = bpp * w * h * (media.fps or 25.0) / 1000.0
+        v_kbps *= codec.ESTIMATE_FACTOR.get(codec.normalize(s.backend), 1.0)
 
     _, a_kbps, _ = resolve_audio(media, s)
     return int((v_kbps + a_kbps) * 1000 / 8 * media.duration)
@@ -283,7 +289,7 @@ def build_command(
     warnings: list[str] = []
     caps = caps or EncCaps()
     src = Path(media.path)
-    enc = ENC_NAME.get(s.encoder, "hevc_nvenc")
+    backend = codec.normalize(s.backend)
     out = output or make_output_path(src, s, s.encoder)
     tw, th, size_note = target_plan(media, s)
     if size_note:
@@ -321,12 +327,17 @@ def build_command(
         cmd += ["-vf", ",".join(filters)]
 
     # ---- 视频编码 ----
-    # 老卡 / 老驱动上 p6 + 空间 AQ + multipass 这一组可能有一项不吃，
-    # 探测没过就退回最朴素的参数：画质略差，但一定出得来片。
-    if caps.advanced:
-        cmd += ["-c:v", enc, "-preset", "p6", "-tune", "hq"]
-    else:
-        cmd += ["-c:v", enc]
+    # 四个后端的预设/质量参数长得不一样，统一由 codec 生成。老卡 / 老驱动上
+    # 完整参数集可能有一项不吃，探测没过就退回最朴素的一档：画质略差，但一定
+    # 出得来片。
+    cmd += codec.video_args(
+        backend,
+        s.encoder,
+        mode="bitrate" if s.mode == "bitrate" else "crf",
+        crf=s.crf,
+        bitrate_kbps=s.bitrate_kbps,
+        advanced=caps.advanced,
+    )
 
     # 像素格式不能交给它自己挑：
     #   4:2:2 / 4:4:4（ProRes、DNxHR…）原样交出去，NVENC 会编成 HEVC Rext，
@@ -359,33 +370,11 @@ def build_command(
         # 10bit 但不带 HDR（ProRes / DNxHR 这类工程素材）：只是降位深，别吓人
         warnings.append(f"{label} 不支持 10bit，已降为 8bit")
 
-    if s.mode == "bitrate":
-        kbps = max(100, int(s.bitrate_kbps))
-        cmd += [
-            "-rc",
-            "cbr",
-            "-b:v",
-            f"{kbps}k",
-            "-maxrate",
-            f"{kbps}k",
-            "-bufsize",
-            f"{kbps * 2}k",
-        ]
-    else:
-        # -b:v 0 必须显式给出，否则会退回默认 2Mbps 目标码率，-cq 被压制导致画质崩
-        cmd += ["-rc", "vbr", "-cq", str(s.crf_to_cq()), "-b:v", "0"]
-
-    if s.encoder in ("h264", "hevc"):
-        if caps.advanced:
-            cmd += [
-                "-spatial-aq", "1",
-                "-aq-strength", "8",
-                "-rc-lookahead", "20",
-                "-multipass", "qres",
-            ]  # fmt: skip
+    if backend == "nvenc" and s.encoder in ("h264", "hevc"):
         # B 帧参考要 Turing 起才有（Pascal / Maxwell / Volta 的 HEVC 连 B 帧都不支持）。
         # 老卡上必须显式写 0：FFmpeg 默认是 -1（自动），gyan.dev 这类构建会自己开
         # middle，NVENC 初始化直接返回「设备不支持」—— 表现就是 HEVC 也压不了。
+        # AMF / QSV / x264 没有这个开关，写了就是「无法识别的选项」。
         cmd += ["-b_ref_mode", "middle" if caps.bframes else "0"]
 
     if s.encoder == "hevc" and s.container in ("mp4", "mov"):

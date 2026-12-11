@@ -16,7 +16,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 SRC_DIR = f"ZZBox v{VERSION}"              # zip 里的顶层目录名，解压不散一地
 SRC = ROOT.parent / f"zz box {VERSION}"   # 打包产物实际位置（与 build.py 默认输出一致）
 STAGE = ROOT / "_stage" / "zip"
@@ -24,9 +24,17 @@ STAGE = ROOT / "_stage" / "zip"
 DROP_IN_LITE = ("bin/ffmpeg.exe", "bin/ffprobe.exe")
 
 
+def _keep(p: Path, src_root: Path) -> bool:
+    """logs/ 和 *.log 不进包：那是我自己跑自检留下的东西，用户不需要。"""
+    rel = p.relative_to(src_root)
+    if "logs" in rel.parts[:-1]:
+        return False
+    return p.suffix.lower() != ".log"
+
+
 def _zip(src_root: Path, top: str, out: Path) -> int:
     """把 src_root 下的所有文件写进 out，条目前缀 top/。返回文件数。"""
-    files = sorted(p for p in src_root.rglob("*") if p.is_file())
+    files = sorted(p for p in src_root.rglob("*") if p.is_file() and _keep(p, src_root))
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in files:
             zf.write(p, f"{top}/{p.relative_to(src_root).as_posix()}")
