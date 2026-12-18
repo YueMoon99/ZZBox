@@ -215,7 +215,7 @@ def output_size(media: MediaInfo, s: AiSettings) -> tuple[int, int]:
 
     只有一个自由度，用户选 2× 就一定是 2×，不会被别处的上限悄悄改写。
     """
-    sw, sh = _even(media.width), _even(media.height)
+    sw, sh = _even(media.display_width), _even(media.display_height)
     if not sw or not sh:
         return 0, 0
     k = s.scale if s.has_upscale else 1
@@ -239,7 +239,7 @@ def infer_scale(s: AiSettings) -> int:
 def infer_pixels(media: MediaInfo, s: AiSettings) -> int:
     """单帧推理面积（像素）。显存够不够、耗时多久，都看这个数。"""
     k = infer_scale(s)
-    return _even(media.width) * k * _even(media.height) * k
+    return _even(media.display_width) * k * _even(media.display_height) * k
 
 
 def recommend_scale(
@@ -256,7 +256,7 @@ def recommend_scale(
     请求 2× 也是按 4× 推理，显卡扛的是 4× 那块画布。按输出面积判会把
     「1080p 选 2×」误判成可跑 —— 实际那是 33 MP 的推理，8G 卡跑不动。
     """
-    sh = _even(media.height)
+    sh = _even(media.display_height)
     if not sh:
         return 2, ""
     if sh >= RECOMMEND_HEIGHT:
@@ -299,7 +299,7 @@ def plan_warnings(
             f"{px / limit:.1f} 倍，可能因显存不足失败或明显变慢"
         )
 
-    if s.has_upscale and ow <= _even(media.width):
+    if s.has_upscale and ow <= _even(media.display_width):
         out.append("输出尺寸没有超过源文件，这次超分不会带来更大画面")
 
     return out
@@ -339,7 +339,7 @@ def color_matrix(media: MediaInfo) -> str:
     space = (media.color_space or "").strip()
     if space in ("bt709", "smpte170m", "bt470bg", "bt2020nc", "bt2020c"):
         return space
-    return "bt709" if (media.height or 0) >= 720 else "smpte170m"
+    return "bt709" if (media.display_height or 0) >= 720 else "smpte170m"
 
 
 def color_range(media: MediaInfo) -> str:
@@ -378,11 +378,11 @@ def estimate_seconds(media: MediaInfo, s: AiSettings, infer_scale: int = 0) -> f
     超分占绝对大头（RIFE 大约只有它的 1/10），所以只按超分建模，
     补帧折进去一个系数。给用户看的是量级，不是承诺。
     """
-    if not s.has_upscale or not media.width or media.duration <= 0:
+    if not s.has_upscale or not media.display_width or media.duration <= 0:
         return 0.0
     frames = estimate_frames(media, replace(s, interp=1))
     base = PER_FRAME_SEC.get(s.model, PER_FRAME_SEC["photo"])
-    mp = (media.width * media.height) / (1280 * 720)
+    mp = (media.display_width * media.display_height) / (1280 * 720)
     k = infer_scale or s.scale
     # 轻量模型对倍率敏感，重量级模型反正固定 4× 推理，不随倍率变
     scale_k = 1.0 if s.model == "photo" else (k / 2) ** 0.7
@@ -412,7 +412,7 @@ def estimate_temp_bytes(
     src_frames = estimate_frames(media, replace(s, interp=1))
     if src_frames <= 0:
         return 0
-    sw, sh = _even(media.width), _even(media.height)
+    sw, sh = _even(media.display_width), _even(media.display_height)
     bpp = PNG_BYTES_PER_PIXEL
     total = src_frames * sw * sh * bpp                      # 拆帧
 
@@ -521,7 +521,7 @@ def make_output_path(
     if s.has_upscale:
         tags.append(f"{out_size[1]}p" if out_size else f"{eff}x")
     if s.has_interp:
-        tags.append(f"{s.interp}fps")
+        tags.append(f"fps{s.interp}x")  # 插帧倍率不是最终帧率
     tag = "_".join(tags) or "ai"
     ext = s.container
     base = f"{src.stem}_AI_{tag}"
@@ -579,7 +579,7 @@ def build_plan(
         d.mkdir(parents=True, exist_ok=True)
 
     src_frames = estimate_frames(media, replace(s, interp=1))
-    uw0, uh0 = _even(media.width * inf), _even(media.height * inf)
+    uw0, uh0 = _even(media.display_width * inf), _even(media.display_height * inf)
 
     # 显存兜底靠分块，不靠降倍率。x4plus 只有 4× 一档，6G 卡选 4× 时倍率
     # 根本降不下来 —— 硬跑就是 OOM。tile 越小，单次进显存的像素越少，
@@ -742,7 +742,7 @@ def build_plan(
     # 只有最终尺寸与引擎输出不一致时才需要缩放（超采样降采样就发生在这里）。
     # 但 scale 无论如何都要留在链上：RGB→YUV 的矩阵得在这里指定，
     # 不带宽高的 scale 就是纯粹的色彩空间转换。
-    uw, uh = _even(media.width * inf), _even(media.height * inf)
+    uw, uh = _even(media.display_width * inf), _even(media.display_height * inf)
     cm, cr = color_matrix(media), color_range(media)
     if not need_mid and (tw, th) != (uw, uh):
         vf = f"scale={tw}:{th}:flags=lanczos:out_color_matrix={cm}:out_range={cr}"
@@ -784,8 +784,6 @@ def build_plan(
         "-color_primaries", "bt709" if cm == "bt709" else "smpte170m",
         "-color_trc", "bt709" if cm == "bt709" else "smpte170m",
     ]  # fmt: skip
-    if s.encoder == "hevc" and s.container in ("mp4", "mov"):
-        mux += ["-tag:v", "hvc1"]
     if s.encoder == "hevc" and s.container in ("mp4", "mov"):
         mux += ["-tag:v", "hvc1"]
     mux += audio_args
@@ -851,21 +849,40 @@ def cleanup(work_dir: str) -> bool:
     return not d.exists()
 
 
-def sweep_stale(root: Path, hours: float = 2.0) -> int:
-    """清掉上次没删掉的临时目录，返回清理掉的个数。
+def lock_workspace(folder: Path):
+    """只标记本次 mkdtemp 创建的目录，长任务持锁期间其他实例不能清理。"""
+    from PySide6.QtCore import QLockFile
 
-    重试能解决绝大部分句柄占用，但总有删不动的（进程被强杀、杀毒软件锁着）。
-    不处理的话这些目录会一直躺在用户盘上占几 GB，而且用户根本不知道它在哪。
-    只清理 2 小时以前的：万一同一个目录下还有另一个实例正在跑，不能动它的。
-    """
-    if not root.is_dir():
-        return 0
+    lock = QLockFile(str(folder / ".zzbox-ai.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        return None
+    try:
+        (folder / ".zzbox-ai").write_bytes(folder.name.encode("utf-8"))
+    except OSError:
+        lock.unlock()
+        return None
+    return lock
+
+
+def sweep_stale(root: Path, hours: float = 2.0) -> int:
+    """用户的输出目录也可以是临时盘，禁止仅凭文件夹名前缀和时间递归删除。"""
     cutoff = time.time() - hours * 3600
     n = 0
     for d in root.glob("zzbox_ai_*"):
         try:
-            if d.is_dir() and d.stat().st_mtime < cutoff and cleanup(str(d)):
-                n += 1
+            if d.is_symlink() or os.path.isjunction(d) or not d.is_dir() or d.stat().st_mtime >= cutoff:
+                continue
+            marker = d / ".zzbox-ai"
+            if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != len(d.name):
+                continue
+            if marker.read_bytes() != d.name.encode("utf-8"):
+                continue
+            lock = lock_workspace(d)
+            if lock is not None:
+                lock.unlock()
+                if cleanup(str(d)):
+                    n += 1
         except OSError:
             continue
     return n

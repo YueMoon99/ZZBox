@@ -94,6 +94,7 @@ class MediaInfo:
     rotation: int = 0
     audio: list[AudioTrack] = field(default_factory=list)
     error: str = ""
+    video_duration: float = 0.0  # 独立于容器时长，音轨可能比画面长
 
     @property
     def ok(self) -> bool:
@@ -308,8 +309,20 @@ def probe_media(path: str | Path) -> MediaInfo:
             info.rotation = _parse_rotation(st)
             info.fps = _parse_fps(st.get("avg_frame_rate") or st.get("r_frame_rate") or "")
             info.vbitrate = int(_to_float(st.get("bit_rate")))
+            info.video_duration = _to_float(st.get("duration"))
+            # FFmpeg 导出的 MKV 可能将整段音频时长写进 stream.duration；
+            # 各轨实际时长在独立的 DURATION 标签中（HH:MM:SS.nnnnnnnnn）。
+            if "matroska" in (fmt.get("format_name") or ""):
+                tag = str((st.get("tags") or {}).get("DURATION", ""))
+                try:
+                    hours, minutes, seconds = tag.split(":")
+                    duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    if duration > 0:
+                        info.video_duration = duration
+                except (ValueError, OverflowError):
+                    pass
             if not info.duration:
-                info.duration = _to_float(st.get("duration"))
+                info.duration = info.video_duration
         elif kind == "audio":
             info.audio.append(
                 AudioTrack(

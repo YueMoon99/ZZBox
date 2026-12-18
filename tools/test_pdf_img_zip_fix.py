@@ -10,7 +10,7 @@
   3. PNG 无损输出时质量不生效：全部选中项都是 PNG 输出则质量条禁用、
      hint 写「PNG 无损输出，质量不生效」；预估数字不随质量变是正常的
 
-素材：用户提供的真实测试图（gpu-video-encoder/测试图.png、测试图.jpg）。
+素材：临时生成高质量 JPEG 和优化过的 PNG；指定 ZZBOX_TEST_IMAGES 可使用外部测试图。
 跑法：python tools/test_pdf_img_zip_fix.py
 """
 
@@ -39,9 +39,6 @@ from app.core.probe import _find_tool  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 from app.ui.page_grid import BADGE_ROLE, BADGE_TONE_ROLE  # noqa: E402
 
-IMG_DIR = ROOT.parents[1]
-PNG = IMG_DIR / "测试图.png"
-JPG = IMG_DIR / "测试图.jpg"
 _fails: list[str] = []
 
 
@@ -112,17 +109,32 @@ def reset_queue(win, app) -> None:
 
 
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="zzbox_pdf_images_") as tmp:
+        if os.environ.get("ZZBOX_TEST_IMAGES"):
+            folder = Path(os.environ["ZZBOX_TEST_IMAGES"])
+        else:
+            from PIL import Image
+            import random
+
+            folder = Path(tmp)
+            im = Image.frombytes("RGB", (640, 480), random.Random(13).randbytes(640 * 480 * 3))
+            im.save(folder / "测试图.jpg", quality=98)
+            im.save(folder / "测试图.png", optimize=True)
+        return run(folder / "测试图.png", folder / "测试图.jpg")
+
+
+def run(png: Path, jpg: Path) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     win = MainWindow()
     win.show()
-    for p in (PNG, JPG):
+    for p in (png, jpg):
         assert p.exists(), f"缺测试图 {p}"
 
     # ---------------------------------------------------------------- 1：预估同源
     print("\n[1] preview_compress_bytes 与确认压缩同一条 ffmpeg 命令")
     ffmpeg = _find_tool("ffmpeg")
     for fmt in ("keep", "jpg", "webp"):
-        for src in (PNG, JPG):
+        for src in (png, jpg):
             info = probe_image(src)
             for q in (30, 78, 95):
                 s = ImageSettings(fmt=fmt, quality=q, max_side=0, strip_meta=False)
@@ -144,7 +156,7 @@ def main() -> int:
     # ---------------------------------------------------------------- 2：PNG 质量条
     print("\n[2] PNG 无损输出：质量条禁用 + 提示（用户实测「拖了不动」的场景）")
     win.img_fmt_chips.set_value("png")
-    win._pdf_add_paths([PNG, JPG])
+    win._pdf_add_paths([png, jpg])
     pump(app, 40)
     uids = [it.uid for it in win.pdf_items]
     win._pdf_begin_compress(uids)
@@ -201,7 +213,7 @@ def main() -> int:
     # ---------------------------------------------------------------- 3：keep 混合
     print("\n[3] 保持原样：PNG 项保持原样，JPG 项正常压缩换入")
     win.img_fmt_chips.set_value("keep")
-    win._pdf_add_paths([PNG, JPG])
+    win._pdf_add_paths([png, jpg])
     pump(app, 40)
     uids = [it.uid for it in win.pdf_items]
     win._pdf_begin_compress(uids)
@@ -253,7 +265,7 @@ def main() -> int:
     # ---------------------------------------------------------------- 4：jpg 输出
     print("\n[4] JPG 输出：预估随质量变化，压缩正常换入")
     win.img_fmt_chips.set_value("jpg")
-    win._pdf_add_paths([PNG, JPG])
+    win._pdf_add_paths([png, jpg])
     pump(app, 40)
     uids = [it.uid for it in win.pdf_items]
     win._pdf_begin_compress(uids)

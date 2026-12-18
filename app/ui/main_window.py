@@ -10,10 +10,10 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCursor,
     QDesktopServices,
@@ -59,8 +59,10 @@ from app.core.ai import (
     infer_scale,
     infer_pixels,
     output_size,
+    make_output_path as make_ai_output_path,
     plan_warnings,
     recommend_scale,
+    lock_workspace,
     sweep_stale,
     vram_profile,
 )
@@ -74,6 +76,7 @@ from app.core.encoder import (
     build_command,
     build_strip_audio_cmd,
     compute_target,
+    containers_for,
     estimate_output_bytes,
     fit_container,
     make_output_path,
@@ -103,6 +106,7 @@ from app.core.image import (
     build_ai_steps,
     build_compress_steps,
     out_format,
+    make_output_path as make_image_output_path,
     plan_summary,
     preview_compress_bytes,
     probe_image,
@@ -125,12 +129,14 @@ from app.core.pdf import (
 from app.core.pdf_runner import PdfRunner
 from app.core.pdf_images import PageStat, estimate_pdf, merge_pdf, stage_page
 from app.core.probe import EnvInfo, probe_environment, _find_tool
+from app.core.queue_files import PendingOutput, RecycleRequest, Stamp, collect_media, file_stamp
 from app.core.runner import EncodeRunner
 from app.core import update as updater
 from app.ui import icons, style
 from app.ui.export_dialog import ExportChoice, ExportDialog, video_formats
 from app.ui.live_page import LivePage
 from app.ui.page_grid import PageGrid
+from app.ui.queue_settings import QueueEditor, VideoSettings
 from app.ui.tray import Tray
 from app.ui.widgets import (
     ChipGroup,
@@ -142,7 +148,7 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.9.0"
+APP_VERSION = "v0.9.1"
 
 # 厂商 → 顶栏状态灯的配色。绿=绿厂，红=A 卡，蓝=英特尔（含核显）
 VENDOR_COLOR = {
@@ -234,8 +240,9 @@ def _pair_text(cur: float, est: float) -> str:
 
 class _Emitter(QObject):
     env_ready = Signal(object)
-    meta_ready = Signal(object)
-    img_meta_ready = Signal(object)
+    scan_ready = Signal(object, object, int)
+    verified = Signal(object, object, object, bool)
+    meta_ready = Signal(object, object, object)
     pdf_thumb_ready = Signal(str, bytes)
     # (generation, 源文件, 页号, PageStat)。带 generation 是为了丢掉过期的
     # 估算结果 —— 用户拖一下质量条，上一轮的几十页结果会陆续飘回来，
@@ -278,11 +285,17 @@ class MainWindow(QMainWindow):
         self._tool_ok = 0
         self._tool_fail = 0
         self._progress_pct = 0
-        self.settings = EncodeSettings()
-        self.ai_settings = AiSettings()
-        # GIF 是第三条管线：它复用压制的进度/完成/托盘逻辑，但命令构造、
-        # 输出命名、体积模型全是自己的一套，所以参数单独存一份。
-        self.gif_settings = GifSettings()
+        self._running = False
+        self._next_timer = QTimer(self)
+        self._next_timer.setSingleShot(True)
+        self._next_timer.timeout.connect(self._resume_queue)
+        self._originals: dict[Path, Stamp | None] = {}
+        self._pending_output: PendingOutput | None = None
+        self._recycle: RecycleRequest | None = None
+        self._verifying = False
+        self._kept = 0
+        self._video_batch: dict[Path, EncodeSettings | GifSettings] = {}
+        self._img_settings: dict[Path, ImageSettings] = {}
         self._gif_run = False
         # 实况图是第四条管线，输入固定为「一张图 + 一条视频」，两条轨各一份路径
         self.live_settings = LiveSettings()
@@ -291,6 +304,7 @@ class MainWindow(QMainWindow):
         # AI 引擎与显存档位：环境探测完成前先留空，UI 上显示「检测中」
         self.engines: dict = {}
         self._ai_root: Path | None = None
+        self._ai_lock = None
         self._ai_jobs: list[dict] = []
         self._ai_cur: dict | None = None
         self._ai_ok = 0
@@ -356,8 +370,10 @@ class MainWindow(QMainWindow):
 
         self.emitter = _Emitter()
         self.emitter.env_ready.connect(self._on_env)
-        self.emitter.meta_ready.connect(self._on_meta)
-        self.emitter.img_meta_ready.connect(self._on_img_meta)
+        self._scans: dict[object, bool] = {}
+        self.emitter.scan_ready.connect(self._on_scan)
+        self.emitter.verified.connect(self._on_verified)
+        self.emitter.meta_ready.connect(self._accept_meta)
         self.emitter.pdf_thumb_ready.connect(self._on_pdf_thumb)
         self.emitter.pdf_stat_ready.connect(self._on_pdf_stat)
         self.emitter.pdf_stat_failed.connect(self._on_pdf_stat_failed)
@@ -366,13 +382,13 @@ class MainWindow(QMainWindow):
 
         self.runner = EncodeRunner(self)
         self.runner.progress.connect(self._on_progress)
-        self.runner.finished.connect(self._on_finished)
+        self.runner.finished.connect(lambda ok, msg: self._check_output(ok, msg, self._on_finished))
 
         # GIF 是两遍（调色板 → 映射），自带一个把两段拼成一条进度条的壳，
         # 对外信号签名与 EncodeRunner 一致，所以直接接到同两个槽上。
         self.gif_runner = GifRunner(self)
         self.gif_runner.progress.connect(self._on_progress)
-        self.gif_runner.finished.connect(self._on_finished)
+        self.gif_runner.finished.connect(lambda ok, msg: self._check_output(ok, msg, self._on_finished))
 
         # 实况图也是两段（主图 → 视频），GifRunner 那套壳正好同构，
         # 只是最后多一步「把两段粘成一个文件」
@@ -383,17 +399,28 @@ class MainWindow(QMainWindow):
         self.ai_runner = AiRunner(self)
         self.ai_runner.progress.connect(self._on_ai_progress)
         self.ai_runner.stage.connect(self._on_ai_stage)
-        self.ai_runner.finished.connect(self._on_ai_finished)
+        self.ai_runner.finished.connect(lambda ok, msg: self._check_output(ok, msg, self._on_ai_finished))
 
         self.img_runner = ImageRunner(self)
         self.img_runner.progress.connect(self._on_img_progress)
-        self.img_runner.finished.connect(self._on_img_finished)
+        self.img_runner.finished.connect(lambda ok, msg: self._check_output(ok, msg, self._on_img_finished))
 
         self.pdf_runner = PdfRunner(self)
         self.pdf_runner.progress.connect(self._on_pdf_progress)
         self.pdf_runner.finished.connect(self._on_pdf_finished)
 
         self._build_ui()
+        self.video_editor = QueueEditor[VideoSettings](
+            self.table, self.tabs, self.files, self.states,
+            [self._collect(), self._collect_ai(), self._collect_gif()],
+            self._load_video, self._refresh_rows,
+        )
+        self.image_editor = QueueEditor[ImageSettings](
+            self.img_table, self.img_tabs, self.img_files, self.img_states,
+            [self._collect_img(0), self._collect_img(1)],
+            self._load_image, self._img_refresh_rows,
+        )
+        self.img_tabs.apply_btn.clicked.connect(self._pdf_invalidate_img_est)
         self._set_mode(0)
         self._setup_tray()
         self._probe_env()
@@ -511,7 +538,7 @@ class MainWindow(QMainWindow):
         logo.setPixmap(icons.logo_pixmap(18))
         title = QLabel(APP_TITLE)
         title.setObjectName("title")
-        # 版本号做成按钮：有新版时它变成「v0.9.0 → v0.9.1」并变绿，点一下
+        # 版本号做成按钮：有新版时它变成「当前版本 → 新版本」并变绿，点一下
         # 直接开下载页；右键能手动查一次，也能把自动检查关掉
         self.ver = QPushButton(APP_VERSION)
         self.ver.setObjectName("version")
@@ -728,22 +755,16 @@ class MainWindow(QMainWindow):
     _HDR_NOTE = "HDR 素材将转为 SDR"
 
     def _hdr_notice(self) -> str:
-        """当前编码器吃不了 10bit 时，队列里只要有 HDR 素材就先说清会转 SDR。"""
-        chips = getattr(self, "enc_chips", None)
-        cache = getattr(self, "media_cache", None)
-        if getattr(self, "_page", 0) != 0 or chips is None or not cache:
+        """逐个检查源视频和它自己的编码器，无关选中行。"""
+        if self._page != 0 or self._tab == 2:
             return ""
-        # 读控件而不是 self.settings：后者只在按「开始压制」时才刷新
-        enc = chips.value() or "hevc"
-        if self.env is not None:
-            item = self.env.encoder(enc)
-            if item is None or item.bit10:
-                return ""
-        elif enc != "h264":
-            # 环境还没探完：按老规矩只对 H.264 提示，别对着 HEVC 报假警
-            return ""
-        for info in cache.values():
-            if info.ok and info.is_hdr and info.bit_depth > 8:
+        for info in self.media_cache.values():
+            if not (info.ok and info.is_hdr and info.bit_depth > 8):
+                continue
+            path = Path(info.path)
+            enc = (self._ai_for(path) if self._tab == 1 else self._encode_for(path)).encoder
+            item = self.env.encoder(enc) if self.env else None
+            if (item and not item.bit10) or (not self.env and enc == "h264"):
                 return self._HDR_NOTE
         return ""
 
@@ -790,6 +811,7 @@ class MainWindow(QMainWindow):
         self._update_start_text()
         self._refresh_count()
         self._img_refresh_count()
+        self._refresh_img()
         if not self.pdf_runner.busy():
             self._pdf_refresh()
         self.live_page.refresh()
@@ -881,7 +903,7 @@ class MainWindow(QMainWindow):
         )
         lay.addLayout(fh)
 
-        self.table = QueueTable()
+        self.table = QueueTable(empty_text="拖入视频或文件夹（含子文件夹），或点右上角“+”添加视频")
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.reordered.connect(self._on_reorder)
@@ -924,7 +946,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(fh)
 
         self.img_table = QueueTable(
-            empty_text="把图片拖到这里，或点右上角“+”添加图片"
+            empty_text="拖入图片或文件夹（含子文件夹），或点右上角“+”添加图片"
         )
         self.img_table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.img_table.itemSelectionChanged.connect(self._img_on_selection)
@@ -1237,22 +1259,9 @@ class MainWindow(QMainWindow):
         return st is not None and not st.compressible
 
     def _pdf_image_settings(self, quality: int | None = None) -> ImageSettings:
-        """PDF 里压图片时，照搬图片工作台当前那一套方案。
-
-        用户刚在图片页调好格式和质量，转头到 PDF 页压缩却换一套默认值，
-        是很容易让人以为是 bug 的。所以这里只读同一批控件。
-        """
-        side = self.img_side_chips.value() or "0"
-        try:
-            max_side = int(side)
-        except ValueError:
-            max_side = 0
-        return ImageSettings(
-            fmt=self.img_fmt_chips.value() or "keep",
-            quality=self.pdf_zip_quality.value() if quality is None else quality,
-            max_side=max_side,
-            strip_meta=(self.img_meta_chips.value() or "keep") == "strip",
-        )
+        """PDF 使用图片工作台的默认方案，不能被某张图的单独设置影响。"""
+        s = self.image_editor.defaults[0] if self.img_files else self._collect_img(0)
+        return replace(s, quality=self.pdf_zip_quality.value() if quality is None else quality)
 
     def _pdf_sub_of(self, it: PdfItem) -> tuple[str, str]:
         """每格下面那行字。压缩预览时是「88kb→66kb」，平时是体积 / pdf文件。"""
@@ -2002,12 +2011,58 @@ class MainWindow(QMainWindow):
         choice = self._ask_export("pdf", default_name="合并", count=len(refs))
         if choice is None:
             return
-        if choice.fmt in ("png", "jpg"):
+        if choice.out_dir is None:
+            self._pdf_export_to_sources(choice.fmt)
+        elif choice.fmt in ("png", "jpg"):
             self._pdf_run_images(refs, choice.fmt, out_dir=choice.out_dir)
         elif choice.fmt == "pdf_many":
             self._pdf_run_pdf_many(refs, prefix="整理")
         else:
             self._pdf_run_pdf_one(refs, stem="合并", name=choice.filename or None)
+
+    def _pdf_export_to_sources(self, fmt: str) -> None:
+        # 图片压缩后 ref.src 指向暂存件。只用它读内容，命名、分组、落点都看原件。
+        pages = [(Path(it.origin_src or it.ref.src), replace(it.ref)) for it in self.pdf_items]
+        groups: dict[Path, list[PageRef]] = {}
+        if fmt == "pdf_many":
+            for src, ref in pages:
+                groups.setdefault(src, []).append(ref)
+        jobs = list(groups.items()) if groups else [(src, [ref]) for src, ref in pages]
+        stamp = self._pdf_stamp()
+        staged = dict(self._pdf_staged) if self._pdf_zip_active() else {}
+        cancel = self.pdf_runner.cancel_event
+
+        def work(progress):
+            for i, (src, refs) in enumerate(jobs):
+                def sub(pct, index=i):
+                    progress(int((index + pct / 100) * 100 / len(jobs)))
+
+                sub(0)
+                if fmt == "pdf_many":
+                    stem, ext = f"{safe_stem(src.stem)}_整理_{stamp}", ".pdf"
+                else:
+                    stem, ext = page_stem(replace(refs[0], src=str(src))), f".{fmt}"
+                pending = PendingOutput(unique_path(src.parent, stem, ext))
+                try:
+                    if fmt in ("png", "jpg"):
+                        images = export_images(refs, pending.path.parent, fmt=fmt, dpi=200.0, quality=92)
+                        if images[0] != pending.path:
+                            images[0].rename(pending.path)
+                    elif staged:
+                        merge_pdf(refs, pending.path, staged=staged, progress=sub, cancel=cancel)
+                    else:
+                        export_pdf(refs, pending.path, progress=sub)
+                    sub(100)  # 发布前最后一次检查用户取消
+                    pending.publish()
+                finally:
+                    pending.close()
+
+        self._pdf_kind = "export" if fmt == "pdf_many" else "image"
+        self._pdf_t0 = time.time()
+        self._pdf_result = i18n.tr("各源文件所在目录")
+        self._set_running(True)
+        self._on_pdf_progress(0)
+        self.pdf_runner.start(work, self._pdf_kind)
 
     def _pdf_stamp(self) -> str:
         return time.strftime("%Y%m%d_%H%M")
@@ -2051,8 +2106,10 @@ class MainWindow(QMainWindow):
             groups.setdefault(ref.src, []).append(ref)
         base = self._pdf_out_base()
         stamp = self._pdf_stamp()
+        used: set[str] = set()
         jobs = [
-            (Path(src).stem, group, base / f"{safe_stem(Path(src).stem)}_{prefix}_{stamp}.pdf")
+            (Path(src).stem, group,
+             unique_path(base, f"{safe_stem(Path(src).stem)}_{prefix}_{stamp}", ".pdf", used))
             for src, group in groups.items()
         ]
         if self._pdf_zip_active():
@@ -2263,7 +2320,7 @@ class MainWindow(QMainWindow):
             [("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")]
         )
         self.enc_chips.set_value("hevc")
-        self.enc_chips.changed.connect(lambda _k: self._refresh_rows())
+        self.enc_chips.changed.connect(lambda _k: self._edit_video("encoder"))
         for key, tip in (
             ("h264", "兼容性最好，同画质体积最大"),
             ("hevc", "同画质约为 H.264 的 88%，现代设备都能播"),
@@ -2275,7 +2332,7 @@ class MainWindow(QMainWindow):
             [("aac", "压缩 AAC"), ("copy", "保留原样"), ("none", "移除")]
         )
         self.audio_chips.set_value("aac")
-        self.audio_chips.changed.connect(lambda _k: self._refresh_rows())
+        self.audio_chips.changed.connect(lambda _k: self._edit_video("audio_mode"))
         self.audio_chips.button("copy").setToolTip("音轨原样拷贝，不重新编码，速度最快")
         self.audio_chips.button("none").setToolTip("输出文件不带音轨")
 
@@ -2317,7 +2374,7 @@ class MainWindow(QMainWindow):
         # QSpinBox 默认横向 Expanding，会和滑块一样被拉开；这里固定成够用的宽度
         self.br_spin.setFixedWidth(132)
         # 码率模式下调这个数字，预估体积同样要跟着变
-        self.br_spin.valueChanged.connect(lambda _v: self._refresh_rows())
+        self.br_spin.valueChanged.connect(lambda _v: self._edit_video("bitrate_kbps"))
         br_row.addWidget(self.br_spin)
         br_row.addStretch(1)
         self._br_row = QWidget()
@@ -2379,13 +2436,13 @@ class MainWindow(QMainWindow):
             [("0", "关闭"), ("2", "2×"), ("3", "3×"), ("4", "4×")], fill=True
         )
         self.ai_scale_chips.set_value("2")
-        self.ai_scale_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_scale_chips.changed.connect(lambda _k: self._edit_video("scale", 1))
 
         self.ai_model_chips = ChipGroup(
             [("photo", "真人实拍"), ("anime", "动画番剧")], fill=True
         )
         self.ai_model_chips.set_value(DEFAULT_MODEL)
-        self.ai_model_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_model_chips.changed.connect(lambda _k: self._edit_video("model", 1))
         for key, (_n, _sc, _label, note) in MODELS.items():
             self.ai_model_chips.button(key).setToolTip(note)
 
@@ -2393,21 +2450,21 @@ class MainWindow(QMainWindow):
             [("1", "关闭"), ("2", "2×"), ("4", "4×")], fill=True
         )
         self.ai_interp_chips.set_value("1")
-        self.ai_interp_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_interp_chips.changed.connect(lambda _k: self._edit_video("interp", 1))
         self.ai_interp_chips.button("2").setToolTip("帧率翻倍，时长不变，音轨原样保留")
 
         self.ai_enc_chips = ChipGroup(
             [("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")], fill=True
         )
         self.ai_enc_chips.set_value("hevc")
-        self.ai_enc_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_enc_chips.changed.connect(lambda _k: self._edit_video("encoder", 1))
 
         # 降噪 / 锐化：补模型短板的两个开关，挤在同一格里省一行
         self.ai_denoise_chips = ChipGroup(
             [("0", "关"), ("1", "轻度"), ("2", "较强")], fill=True
         )
         self.ai_denoise_chips.set_value("0")
-        self.ai_denoise_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_denoise_chips.changed.connect(lambda _k: self._edit_video("denoise", 1))
         for k in ("0", "1", "2"):
             self.ai_denoise_chips.button(k).setToolTip(
                 "低码率视频先降噪再超分，避免把压缩块和振铃一起放大 4 倍\n"
@@ -2417,7 +2474,7 @@ class MainWindow(QMainWindow):
             [("0", "关"), ("1", "轻度"), ("2", "较强")], fill=True
         )
         self.ai_sharpen_chips.set_value("1")
-        self.ai_sharpen_chips.changed.connect(lambda _k: self._refresh_ai_rows())
+        self.ai_sharpen_chips.changed.connect(lambda _k: self._edit_video("sharpen", 1))
         for k in ("0", "1", "2"):
             self.ai_sharpen_chips.button(k).setToolTip(
                 "4× 重建后降到目标尺寸，边缘会软一档，补一点 unsharp 拉回来\n"
@@ -2452,7 +2509,7 @@ class MainWindow(QMainWindow):
             fill=True,
         )
         self.gif_scale.set_value("1")
-        self.gif_scale.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_scale.changed.connect(lambda _k: self._edit_video("scale", 2))
         self.gif_scale.button("0.25").setToolTip(
             "四分之一尺寸，适合表情包；体积约为 ×1 的 1/16"
         )
@@ -2474,7 +2531,7 @@ class MainWindow(QMainWindow):
             fill=True,
         )
         self.gif_colors.set_value("256")
-        self.gif_colors.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_colors.changed.connect(lambda _k: self._edit_video("colors", 2))
         self.gif_colors.button("32").setToolTip(
             "色数最省，渐变会出现明显色带，适合线条/文字类画面"
         )
@@ -2499,7 +2556,7 @@ class MainWindow(QMainWindow):
             fill=True,
         )
         self.gif_fps.set_value("10")
-        self.gif_fps.changed.connect(lambda _k: self._refresh_gif_rows())
+        self.gif_fps.changed.connect(lambda _k: self._edit_video("fps", 2))
         self.gif_fps.button("10").setToolTip("动图最常见的帧率，体积与流畅度的平衡点")
         self.gif_fps.button("keep").setToolTip(
             "按源视频帧率抽帧；60fps 的素材转出来会比 10fps 大 6 倍"
@@ -2557,12 +2614,6 @@ class MainWindow(QMainWindow):
             alerts.append(f"源片 {m.duration_text}，GIF 不适合长片段，建议先裁短")
         self.gif_panel.set_alert("⚠ " + " · ".join(alerts) if alerts else "")
 
-    def _refresh_gif_rows(self) -> None:
-        """GIF 参数一变，队列里每行的规格与预估都要跟着重算。"""
-        s = self._collect_gif()
-        for path in self.files:
-            self._paint_row(path, None)
-        self._refresh_gif()
 
     # ------------------------------------------------------------ 托盘
     def _setup_tray(self) -> None:
@@ -2628,6 +2679,9 @@ class MainWindow(QMainWindow):
         if self._page == 3:
             runnable = self.live_page.has_both()
             ready_env = bool(self.env and self.env.ffmpeg)
+        elif self._page == 1:
+            runnable = any(not st.locked and st.phase == "ready" for st in self.img_states.values())
+            ready_env = bool(self.env and self.env.ffmpeg)
         elif self._page == 2:
             # PDF 不依赖 FFmpeg，环境没探测好也照样能导出
             runnable = bool(self.pdf_items)
@@ -2642,7 +2696,7 @@ class MainWindow(QMainWindow):
         self.tray.set_state(
             status,
             tip,
-            can_start=ready_env and runnable and not busy,
+            can_start=ready_env and runnable and not busy and not self._scans,
             can_cancel=busy,
         )
 
@@ -2715,8 +2769,7 @@ class MainWindow(QMainWindow):
             [("keep", "保持原样"), ("jpg", "JPG"), ("png", "PNG"), ("webp", "WebP")]
         )
         self.img_fmt_chips.set_value("keep")
-        self.img_fmt_chips.changed.connect(lambda _k: self._img_refresh_rows())
-        self.img_fmt_chips.changed.connect(self._pdf_invalidate_img_est)
+        self.img_fmt_chips.changed.connect(lambda _k: self._edit_image("fmt"))
         self.img_fmt_chips.button("keep").setToolTip("跟随每张图自己的格式，只改质量和尺寸")
         self.img_fmt_chips.button("jpg").setToolTip("通用性最好，不支持透明")
         self.img_fmt_chips.button("png").setToolTip("无损，体积最大，支持透明")
@@ -2735,19 +2788,17 @@ class MainWindow(QMainWindow):
             stretch=False,
         )
         self.img_side_chips.set_value("0")
-        self.img_side_chips.changed.connect(lambda _k: self._img_refresh_rows())
-        self.img_side_chips.changed.connect(self._pdf_invalidate_img_est)
+        self.img_side_chips.changed.connect(self._on_side_chip)
         self.img_side_input = QLineEdit()
         self.img_side_input.setPlaceholderText("像素")
         self.img_side_input.setFixedWidth(64)
         self.img_side_input.setToolTip("自定义长边像素，只缩不放")
         # 自定义长边也必须重算表格里的「预计导出大小」，不能只刷面板说明
-        self.img_side_input.textChanged.connect(lambda _t: self._img_refresh_rows())
+        self.img_side_input.textChanged.connect(self._on_side_input)
 
         self.img_meta_chips = ChipGroup([("keep", "保留"), ("strip", "清除")])
         self.img_meta_chips.set_value("keep")
-        self.img_meta_chips.changed.connect(lambda _k: self._img_refresh_rows())
-        self.img_meta_chips.changed.connect(self._pdf_invalidate_img_est)
+        self.img_meta_chips.changed.connect(lambda _k: self._edit_image("strip_meta"))
         self.img_meta_chips.button("strip").setToolTip(
             "去掉 EXIF、拍摄时间、GPS 和相机型号 —— 发图前建议清掉"
         )
@@ -2764,7 +2815,7 @@ class MainWindow(QMainWindow):
 
     def _on_img_quality(self, v: int) -> None:
         self.img_quality_value.setText(str(v))
-        self._img_refresh_rows()
+        self._edit_image("quality")
 
     def _img_quality_row(self) -> QWidget:
         row = QHBoxLayout()
@@ -2798,13 +2849,13 @@ class MainWindow(QMainWindow):
             [("0", "关闭"), ("2", "2×"), ("3", "3×"), ("4", "4×")], fill=True
         )
         self.img_ai_scale.set_value("2")
-        self.img_ai_scale.changed.connect(lambda _k: self._img_refresh_rows())
+        self.img_ai_scale.changed.connect(lambda _k: self._edit_image("scale", 1))
 
         self.img_ai_model = ChipGroup(
             [("photo", "真人实拍"), ("anime", "动画番剧")], fill=True
         )
         self.img_ai_model.set_value(DEFAULT_MODEL)
-        self.img_ai_model.changed.connect(lambda _k: self._img_refresh_rows())
+        self.img_ai_model.changed.connect(lambda _k: self._edit_image("model", 1))
         for key, (_n, _sc, _label, note) in MODELS.items():
             self.img_ai_model.button(key).setToolTip(note)
 
@@ -2813,19 +2864,19 @@ class MainWindow(QMainWindow):
             fill=True,
         )
         self.img_ai_fmt.set_value("keep")
-        self.img_ai_fmt.changed.connect(lambda _k: self._img_refresh_rows())
+        self.img_ai_fmt.changed.connect(lambda _k: self._edit_image("fmt", 1))
         self.img_ai_fmt.button("png").setToolTip("超分细节最完整的落盘格式，体积也最大")
 
         self.img_ai_denoise = ChipGroup(
             [("0", "关"), ("1", "轻度"), ("2", "较强")], fill=True
         )
         self.img_ai_denoise.set_value("0")
-        self.img_ai_denoise.changed.connect(lambda _k: self._img_refresh_rows())
+        self.img_ai_denoise.changed.connect(lambda _k: self._edit_image("denoise", 1))
         self.img_ai_sharpen = ChipGroup(
             [("0", "关"), ("1", "轻度"), ("2", "较强")], fill=True
         )
         self.img_ai_sharpen.set_value("1")
-        self.img_ai_sharpen.changed.connect(lambda _k: self._img_refresh_rows())
+        self.img_ai_sharpen.changed.connect(lambda _k: self._edit_image("sharpen", 1))
 
         panel.add("倍率", self.img_ai_scale, tag_w=32)
         panel.add("模型", self.img_ai_model, tag_w=32)
@@ -2848,13 +2899,57 @@ class MainWindow(QMainWindow):
             return max(16, min(20000, int(txt)))
         return 0
 
-    def _collect_img(self) -> ImageSettings:
+    def _load_image(self, s: ImageSettings) -> None:
+        if self.img_tab == 0:
+            self.img_fmt_chips.set_value(s.fmt)
+            self.img_meta_chips.set_value("strip" if s.strip_meta else "keep")
+            with QSignalBlocker(self.img_quality_slider), QSignalBlocker(self.img_side_input):
+                self.img_quality_slider.setValue(s.quality)
+                self.img_quality_value.setText(str(s.quality))
+                side = str(s.max_side)
+                if self.img_side_chips.button(side):
+                    self.img_side_chips.set_value(side)
+                    self.img_side_input.clear()
+                else:
+                    self.img_side_chips.clear_selection()
+                    self.img_side_input.setText(side)
+        else:
+            self.img_ai_fmt.set_value(s.fmt)
+            self.img_ai_model.set_value(s.model)
+            self.img_ai_scale.set_value(str(s.scale))
+            self.img_ai_denoise.set_value(str(s.denoise))
+            self.img_ai_sharpen.set_value(str(s.sharpen))
+
+    def _image_for(self, path: Path) -> ImageSettings:
+        s = self.image_editor.get(path, self.img_tab)
+        return replace(s, output_dir=self.out_dir.text().strip())
+
+    def _edit_image(self, field: str, tab: int = 0) -> None:
+        paths = self.image_editor.edit(tab, self._collect_img(tab), field)
+        if tab == self.img_tab:
+            self._img_refresh_rows(paths)
+        if tab == 0 and field != "quality" and not self.image_editor.selected():
+            self._pdf_invalidate_img_est()
+
+    def _on_side_chip(self, _key: str) -> None:
+        with QSignalBlocker(self.img_side_input):
+            self.img_side_input.clear()
+        self._edit_image("max_side")
+
+    def _on_side_input(self, text: str) -> None:
+        if text.strip():
+            self.img_side_chips.clear_selection()
+        else:
+            self.img_side_chips.set_value("0")
+        self._edit_image("max_side")
+
+    def _collect_img(self, tab: int | None = None) -> ImageSettings:
         """按当前页签收集图片参数。
 
         两个页签共用 ImageSettings 这个结构，但只用各自那部分字段 ——
         压缩页不碰模型，超分页不碰质量，省得一边的默认值污染另一边。
         """
-        if self.img_tab == 0:
+        if (self.img_tab if tab is None else tab) == 0:
             strip = (self.img_meta_chips.value() or "keep") == "strip"
             return ImageSettings(
                 fmt=self.img_fmt_chips.value() or "keep",
@@ -2888,27 +2983,7 @@ class MainWindow(QMainWindow):
             self._img_add_paths([Path(f) for f in files])
 
     def _img_add_paths(self, paths: list[Path]) -> None:
-        added: list[Path] = []
-        for p in paths:
-            if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
-                continue
-            if p in self.img_files:
-                continue
-            self.img_files.append(p)
-            self.img_states[p] = RowState()
-            added.append(p)
-        if not added:
-            return
-        self._img_rebuild()
-        if self.img_table.currentRow() < 0:
-            self.img_table.setCurrentCell(0, 0)
-
-        def work() -> None:
-            for p in added:
-                self.img_cache[str(p)] = probe_image(p)
-                self.emitter.img_meta_ready.emit(p)
-
-        threading.Thread(target=work, daemon=True).start()
+        self._queue_paths(paths, image=True)
 
     def _img_state(self, path: Path) -> RowState:
         st = self.img_states.get(path)
@@ -2929,7 +3004,7 @@ class MainWindow(QMainWindow):
             return "读取中…", "—", "—", "—"
         if not info.ok:
             return "—", "—", human_size(info.size), "—"
-        s = self._collect_img()
+        s = self._image_for(path)
         # 这一列只有 200px，放「尺寸 · 格式」刚好；plan_summary 那串带
         # 「4× 推理」的完整说明留给面板，塞进表格会被中间省略成
         # 「2560×14…理 · JPG」，反而看不出输出多大
@@ -2949,26 +3024,26 @@ class MainWindow(QMainWindow):
         self.img_table.render(
             self.img_rows[idx],
             self._img_state(path),
+            tab=self.img_tab,
             src=src,
             out=out,
             src_size=ssize,
             est=est,
         )
 
-    def _img_refresh_rows(self) -> None:
-        """参数一变，全表重算输出规格与预估体积。"""
-        for path in self.img_files:
+    def _img_refresh_rows(self, paths: list[Path] | None = None) -> None:
+        for path in self.img_files if paths is None else paths:
             self._img_paint_row(path)
         self._refresh_img()
 
     def _img_rebuild(self) -> None:
-        cur = self.img_table.currentRow()
         self.img_rows = self.img_table.rebuild(self.img_files)
         for i, path in enumerate(self.img_files):
             src, out, ssize, est = self._img_row_texts(path)
             self.img_table.render(
                 self.img_rows[i],
                 self._img_state(path),
+                tab=self.img_tab,
                 src=src,
                 out=out,
                 src_size=ssize,
@@ -2978,8 +3053,6 @@ class MainWindow(QMainWindow):
             acts.lock_clicked.connect(self._img_on_lock)
             acts.retry_clicked.connect(self._img_on_retry)
             acts.delete_clicked.connect(self._img_on_delete)
-        if self.img_files:
-            self.img_table.setCurrentCell(min(max(cur, 0), len(self.img_files) - 1), 0)
         self._img_refresh_count()
         self._img_on_selection()
 
@@ -3016,6 +3089,7 @@ class MainWindow(QMainWindow):
     def _img_clear(self) -> None:
         if self._busy():
             return
+        self._cancel_scans(image=True)
         self.img_files.clear()
         self.img_states.clear()
         self.img_cache.clear()
@@ -3060,8 +3134,10 @@ class MainWindow(QMainWindow):
         item = self.img_files.pop(src)
         self.img_files.insert(dst, item)
         self._img_rebuild()
+        self.img_table.setCurrentCell(dst, 0)
 
     def _img_on_selection(self) -> None:
+        self.image_editor.show_selection()
         rows = self._img_selected_rows()
         self.img_btn_retry.setEnabled(bool(rows) and not self._busy())
         self.img_btn_del.setEnabled(bool(rows) and not self._busy())
@@ -3117,8 +3193,8 @@ class MainWindow(QMainWindow):
 
         spec, cost = plan_summary(info, s)
         warn = warnings_for(info, s)
-        # 台数提示放在最前面：用户最想知道「这批要跑多久」
-        head = f"共 {n} 张　" if n > 1 else ""
+        # 规格与估算只对应当前预览文件，不是整队的合计。
+        head = f"{Path(info.path).name} · " if n > 1 else ""
         line = f"{head}{spec} · {cost}"
         alert = "⚠ " + " · ".join(warn) if warn else ""
         # 两个页签各有自己的说明行，另一页留空 —— 它当前不参与处理，
@@ -3173,15 +3249,27 @@ class MainWindow(QMainWindow):
             )
         )
 
-        for e in info.encoders:
-            self.enc_chips.set_available(e.key, e.available, e.reason)
-            self.ai_enc_chips.set_available(e.key, e.available, e.reason)
-            self._tag_encoder_chip(e)
-        if not any(e.available for e in info.encoders):
+        with QSignalBlocker(self.enc_chips), QSignalBlocker(self.ai_enc_chips):
+            for e in info.encoders:
+                self.enc_chips.set_available(e.key, e.available, e.reason)
+                self.ai_enc_chips.set_available(e.key, e.available, e.reason)
+                self._tag_encoder_chip(e)
+        available = [e.key for e in info.encoders if e.available]
+        if not available:
             self.btn_start.setEnabled(False)
+        else:
+            # 探测完成前，默认值和未选中的行也可能已选了不可用的编码器。
+            for s in self.video_editor.defaults:
+                if isinstance(s, (EncodeSettings, AiSettings)) and s.encoder not in available:
+                    s.encoder = available[0]
+            for st in self.states.values():
+                for s in st.overrides.values():
+                    if isinstance(s, (EncodeSettings, AiSettings)) and s.encoder not in available:
+                        s.encoder = available[0]
+            self.video_editor.show_selection()
         # AI 引擎缺失不算环境错误：普通压制照样能用，只把增强页标出来
         self.engines = detect_engines()
-        self._refresh_ai()
+        self._refresh_rows()
         self._sync_tray()
 
     def _tag_encoder_chip(self, e) -> None:
@@ -3255,6 +3343,9 @@ class MainWindow(QMainWindow):
         ("一分钟上手", [
             "视频：拖进来 → 选编码器和画质 → 开始压制，一批文件可以混着跑。",
             "图片：批量压缩、转格式，或者直接用 AI 放大。",
+            "视频和图片：拖入文件夹会扫描所有子文件夹。选中行可单独调参，蓝色文件名表示已单独设置。",
+            "批量导出可选「导出到原文件夹」，成品放在各自原件旁，同名自动编号。",
+            "导出时可勾选回收原文件，仅本次生效。回收后如需重提，请先从回收站还原。",
             "PDF：拖入 PDF 或图片，按页排序后导出。",
             "实况图：一张照片 + 一段视频，合成手机相册认得的实况照片。",
         ]),
@@ -3334,16 +3425,31 @@ class MainWindow(QMainWindow):
 
     # ============================================================ 文件
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
+        if event.source() is None and event.possibleActions() & Qt.CopyAction and event.mimeData().hasUrls():
+            event.setDropAction(Qt.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
 
     def dropEvent(self, event) -> None:  # noqa: N802
+        if self._busy() or event.source() is not None or not (event.possibleActions() & Qt.CopyAction):
+            event.ignore()
+            return
         paths = [
             Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()
         ]
-        pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
-        vids = [p for p in paths if p.suffix.lower() in VIDEO_EXT]
-        imgs = [p for p in paths if p.suffix.lower() in IMAGE_EXT]
+        # 目录按松手时的工作台筛选；单独拖进来的文件仍然按类型分流。
+        folders = {p for p in paths if p.is_dir()}
+        direct = [p for p in paths if p not in folders]
+        pdfs = [p for p in direct if p.suffix.lower() == ".pdf"]
+        vids = [p for p in direct if p.suffix.lower() in VIDEO_EXT]
+        imgs = [p for p in direct if p.suffix.lower() in IMAGE_EXT]
+        if not (vids or imgs or pdfs or (folders and self._page in (0, 1))):
+            event.ignore()
+            return
+        # 只读取文件，绝不能让来源程序把拖放当成移动操作。
+        event.setDropAction(Qt.CopyAction)
+        event.accept()
 
         # 在 PDF 工作台里拖进来的一律进 PDF 队列 —— 用户已经站在这个页面
         # 上，把图片塞进图片工作台等于让他自己再找一遍
@@ -3357,10 +3463,16 @@ class MainWindow(QMainWindow):
             self.live_page.add_paths(paths)
             return
 
-        if vids:
+        if folders and self._page == 0:
+            self._add_paths([p for p in paths if p in folders or p.suffix.lower() in VIDEO_EXT])
+        elif vids:
             self._add_paths(vids)
-        if imgs:
+        if folders and self._page == 1:
+            self._img_add_paths([p for p in paths if p in folders or p.suffix.lower() in IMAGE_EXT])
+        elif imgs:
             self._img_add_paths(imgs)
+        if folders and not pdfs:
+            return
         # PDF 落在别的页：自动切到 PDF 工作台，手不用离开鼠标
         if pdfs:
             self._pdf_add_paths(pdfs)
@@ -3381,31 +3493,93 @@ class MainWindow(QMainWindow):
             self._add_paths([Path(f) for f in files])
 
     def _add_paths(self, paths: list[Path]) -> None:
-        added: list[Path] = []
-        for p in paths:
-            if not p.is_file():
-                continue
-            if p.suffix.lower() not in VIDEO_EXT:
-                continue
-            if p in self.files:
-                continue
-            self.files.append(p)
-            self.states[p] = RowState()
-            added.append(p)
+        self._queue_paths(paths, image=False)
 
-        if not added:
+    def _queue_paths(self, paths: list[Path], *, image: bool) -> None:
+        extensions = IMAGE_EXT if image else VIDEO_EXT
+        if not any(p.is_dir() for p in paths):
+            files, _ = collect_media(paths, extensions)
+            self._append_media(files, image)
             return
-        self._rebuild_list()
-        if self.table.currentRow() < 0:
-            self.table.setCurrentCell(0, 0)
+
+        # 大目录（尤其是网络盘）不要挡住 Qt 事件循环。清空队列会使扫描失效。
+        token = object()
+        self._scans[token] = image
+        self.btn_start.setEnabled(False)
+        self.stats_label.setText("正在扫描文件夹…")
+
+        def scan() -> None:
+            try:
+                files, skipped = collect_media(paths, extensions)
+            except Exception as exc:  # 失败也要通知主线程释放扫描令牌
+                files, skipped = str(exc) or type(exc).__name__, 0
+            self.emitter.scan_ready.emit(token, files, skipped)
+
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _on_scan(self, token: object, files: list[Path] | str, skipped: int) -> None:
+        image = self._scans.pop(token, None)
+        if image is None:
+            return
+        if not self._scans and not self._busy():
+            self.btn_start.setEnabled(True)
+        if isinstance(files, str):
+            self.stats_label.setText(i18n.tr("文件夹扫描失败：{}").format(files))
+            self._sync_tray()
+            return
+        n = self._append_media(files, image)
+        text = f"已添加 {n} 项" if files else "没有找到支持的文件"
+        if skipped:
+            text += f" · 跳过 {skipped} 个不可读目录"
+        self.stats_label.setText("正在扫描文件夹…" if self._scans else text)
+
+    def _cancel_scans(self, image: bool) -> None:
+        for token, target in list(self._scans.items()):
+            if target == image:
+                del self._scans[token]
+                if not self._scans:
+                    self.btn_start.setEnabled(True)
+                    self.stats_label.clear()
+
+    def _append_media(self, paths: list[Path], image: bool) -> int:
+        files = self.img_files if image else self.files
+        states = self.img_states if image else self.states
+        added = []
+        for path in paths:
+            if path in states:
+                continue
+            files.append(path)
+            # 入队时绑定身份；异步探测、AI 规划和保存对话框都不能替换这份授权。
+            states[path] = RowState(extra={"source_stamp": file_stamp(path)})
+            added.append((path, states[path]))
+        if not added:
+            return 0
+        if image:
+            self._img_rebuild()
+        else:
+            self._rebuild_list()
 
         def work() -> None:
-            for p in added:
-                info = probe_media(p)
-                self.media_cache[str(p)] = info
-                self.emitter.meta_ready.emit(p)
+            probe = probe_image if image else probe_media
+            for path, state in added:
+                if states.get(path) is state:
+                    self.emitter.meta_ready.emit(path, state, probe(path))
 
         threading.Thread(target=work, daemon=True).start()
+        return len(added)
+
+    def _accept_meta(self, path: Path, state: RowState, info: MediaInfo | ImageInfo) -> None:
+        # 扫描期间可能已删除、重新导入或开始处理；不让迟到的结果覆盖新状态。
+        image = isinstance(info, ImageInfo)
+        states = self.img_states if image else self.states
+        if states.get(path) is not state or state.phase != "ready":
+            return
+        if image:
+            self.img_cache[str(path)] = info
+            self._on_img_meta(path)
+        else:
+            self.media_cache[str(path)] = info
+            self._on_meta(path)
 
     # ------------------------------------------------------------ 队列渲染
     def _state(self, path: Path) -> RowState:
@@ -3421,9 +3595,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             return -1
 
-    def _row_texts(
-        self, path: Path, s: EncodeSettings | None = None
-    ) -> tuple[str, str, str, str]:
+    def _row_texts(self, path: Path) -> tuple[str, str, str, str]:
         """原始格式 / 导出格式 / 原始大小 / 预计导出大小。
 
         结论跟着当前页签走：压缩页按缩放算，AI 页按超分倍率算。以前这里恒用
@@ -3437,7 +3609,7 @@ class MainWindow(QMainWindow):
             return "—", "—", human_size(info.size), "—"
 
         if self._tab == 1:
-            ai = self._collect_ai()
+            ai = self._ai_for(path)
             w, h = output_size(info, ai)
             fps = (info.fps or 0) * (ai.interp if ai.has_interp else 1)
             out = (
@@ -3454,7 +3626,7 @@ class MainWindow(QMainWindow):
             return info.spec_text, out, human_size(info.size), est
 
         if self._tab == 2:
-            gs = self._collect_gif()
+            gs = self._gif_for(path)
             w, h = gif_target(info, gs)
             if not w or not h:
                 return info.spec_text, "—", human_size(info.size), "—"
@@ -3463,20 +3635,21 @@ class MainWindow(QMainWindow):
             est = human_size(estimate_gif_bytes(info, gs))
             return info.spec_text, out, human_size(info.size), est
 
-        settings = s or self._collect()
+        settings = self._encode_for(path)
         w, h = compute_target(info, settings)
         out = f"{w}×{h} · {info.fps_text} · {info.duration_text}" if w and h else "—"
         est = human_size(estimate_output_bytes(info, settings))
         return info.spec_text, out, human_size(info.size), est
 
-    def _paint_row(self, path: Path, s: EncodeSettings | None = None) -> None:
+    def _paint_row(self, path: Path) -> None:
         idx = self._row_index(path)
         if not (0 <= idx < len(self.rows)):
             return
-        src, out, ssize, est = self._row_texts(path, s)
+        src, out, ssize, est = self._row_texts(path)
         self.table.render(
             self.rows[idx],
             self._state(path),
+            tab=self._tab,
             src=src,
             out=out,
             src_size=ssize,
@@ -3487,13 +3660,13 @@ class MainWindow(QMainWindow):
         self._paint_row(path)
         self._refresh_count()
 
-    def _refresh_rows(self) -> None:
-        """参数一变，全表重算导出格式与预计体积（不重新读媒体信息）。"""
-        s = self._collect()
-        for path in self.files:
-            self._paint_row(path, s)
+    def _refresh_rows(self, paths: list[Path] | None = None) -> None:
+        for path in self.files if paths is None else paths:
+            self._paint_row(path)
         self._refresh_scale_preview()
         self._refresh_mode_hint()
+        self._refresh_ai()
+        self._refresh_gif()
 
     def _rebuild_list(self) -> None:
         """把 files/states 重新铺成表格。
@@ -3501,14 +3674,13 @@ class MainWindow(QMainWindow):
         拖拽排序会打乱行控件与数据的对应关系，所以统一按「数据是唯一真相、
         界面由数据渲染」处理：任何结构性变化都整表重建，避免索引错位。
         """
-        cur = self.table.currentRow()
         self.rows = self.table.rebuild(self.files)
-        s = self._collect()
         for i, path in enumerate(self.files):
-            src, out, ssize, est = self._row_texts(path, s)
+            src, out, ssize, est = self._row_texts(path)
             self.table.render(
                 self.rows[i],
                 self._state(path),
+                tab=self._tab,
                 src=src,
                 out=out,
                 src_size=ssize,
@@ -3518,8 +3690,7 @@ class MainWindow(QMainWindow):
             acts.lock_clicked.connect(self._on_lock)
             acts.retry_clicked.connect(self._on_retry)
             acts.delete_clicked.connect(self._on_delete)
-        if self.files:
-            self.table.setCurrentCell(min(max(cur, 0), len(self.files) - 1), 0)
+
         self._refresh_count()
         self._on_selection_changed()
 
@@ -3583,6 +3754,7 @@ class MainWindow(QMainWindow):
     def _clear_files(self) -> None:
         if self._busy():
             return
+        self._cancel_scans(image=False)
         self.files.clear()
         self.states.clear()
         self.media_cache.clear()
@@ -3640,7 +3812,8 @@ class MainWindow(QMainWindow):
         self.table.setCurrentCell(dst, 0)
 
     def _current_media(self) -> MediaInfo | None:
-        idx = self.table.currentRow()
+        rows = self._selected_rows()
+        idx = rows[0] if rows else self.table.currentRow()
         if idx < 0 or idx >= len(self.files):
             idx = 0
         if 0 <= idx < len(self.files):
@@ -3648,6 +3821,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_selection_changed(self) -> None:
+        self.video_editor.show_selection()
         self._refresh_scale_preview()
         self._refresh_ai()
         self._refresh_gif()
@@ -3655,9 +3829,7 @@ class MainWindow(QMainWindow):
         idle = not self._busy()
         self.btn_retry_sel.setEnabled(has_sel and idle)
         self.btn_del_sel.setEnabled(has_sel and idle)
-        m = self._current_media()
-        if m and m.ok:
-            self._refresh_scale_preview()
+
 
     # ------------------------------------------------------------ 多选
     def _selected_rows(self) -> list[int]:
@@ -3716,25 +3888,85 @@ class MainWindow(QMainWindow):
         return self._index if 0 <= self._index < len(self.files) else -1
 
     # ========================================================== 参数联动
+    # ------------------------------------------------------------ 逐项参数
+    def _load_video(self, s: EncodeSettings | AiSettings | GifSettings) -> None:
+        # 切行只回填面板，不触发编辑信号。ChipGroup.set_value 默认不发 changed。
+        if isinstance(s, EncodeSettings):
+            self.enc_chips.set_value(s.encoder)
+            self.audio_chips.set_value(s.audio_mode)
+            self.mode_chips.set_value(s.mode)
+            with QSignalBlocker(self.crf_slider), QSignalBlocker(self.br_spin):
+                self.crf_slider.setValue(s.crf)
+                self.br_spin.setValue(s.bitrate_kbps)
+            self.crf_value.setText(str(s.crf))
+            self._show_quality_mode(s.mode)
+            pct = str(s.scale_percent)
+            with QSignalBlocker(self.custom_pct):
+                if self.scale_chips.button(pct):
+                    self.scale_chips.set_value(pct)
+                    self.custom_pct.clear()
+                else:
+                    self.scale_chips.clear_selection()
+                    self.custom_pct.setText(pct if s.scale_percent else f"{s.custom_w}x{s.custom_h}")
+        elif isinstance(s, AiSettings):
+            self.ai_scale_chips.set_value(str(s.scale))
+            self.ai_interp_chips.set_value(str(s.interp))
+            self.ai_model_chips.set_value(s.model)
+            self.ai_enc_chips.set_value(s.encoder)
+            self.ai_denoise_chips.set_value(str(s.denoise))
+            self.ai_sharpen_chips.set_value(str(s.sharpen))
+        else:
+            self.gif_scale.set_value(s.scale)
+            self.gif_colors.set_value(s.colors)
+            self.gif_fps.set_value(s.fps)
+
+    def _encode_for(self, path: Path) -> EncodeSettings:
+        # 输出目录和容器属于本次导出；显卡探测也可能在用户调完参数之后才返回。
+        s = self.video_editor.get(path, 0)
+        assert isinstance(s, EncodeSettings)
+        return replace(s, output_dir=self.out_dir.text().strip(),
+                       container=fit_container(s.encoder, self._export_container),
+                       backend=self.env.backend_of(s.encoder) if self.env else "nvenc")
+
+    def _ai_for(self, path: Path) -> AiSettings:
+        s = self.video_editor.get(path, 1)
+        assert isinstance(s, AiSettings)
+        item = self.env.encoder(s.encoder) if self.env else None
+        return replace(s, output_dir=self.out_dir.text().strip(),
+                       container=fit_container(s.encoder, self._export_container),
+                       backend=self.env.backend_of(s.encoder) if self.env else "nvenc",
+                       advanced=item.advanced if item else True)
+
+    def _gif_for(self, path: Path) -> GifSettings:
+        s = self.video_editor.get(path, 2)
+        assert isinstance(s, GifSettings)
+        return replace(s, output_dir=self.out_dir.text().strip())
+
+    def _edit_video(self, field: str, tab: int = 0) -> None:
+        collect = (self._collect, self._collect_ai, self._collect_gif)[tab]
+        paths = self.video_editor.edit(tab, collect(), field)
+        if tab == self._tab:
+            self._refresh_rows(paths)
+
     def _on_mode_changed(self, key: str) -> None:
+        self._show_quality_mode(key)
+        self._edit_video("mode")
+
+    def _show_quality_mode(self, key: str) -> None:
         is_crf = key == "crf"
         self._crf_row.setVisible(is_crf)
         self._br_row.setVisible(not is_crf)
-        # 这里原来往 self.crf_hint 写说明文字，但那个控件根本不存在 ——
-        # 每次切模式/拖 CRF 都抛 AttributeError，被 Qt 吞掉，于是后面的
-        # _refresh_rows() 从来没执行过：队列里的「预计导出大小」纹丝不动。
-        # 说明文字挂到滑块 tooltip 上，该做的重算照做。
+
         self.crf_slider.setToolTip(
             self._crf_hint_text(self.crf_slider.value())
             if is_crf
             else "目标码率 · 1080p 建议 4000~8000 kbps，数值越大越清晰"
         )
-        self._refresh_rows()
 
     def _on_crf_changed(self, v: int) -> None:
         self.crf_value.setText(str(v))
         self.crf_slider.setToolTip(self._crf_hint_text(v))
-        self._refresh_rows()
+        self._edit_video("crf")
 
     @staticmethod
     def _crf_hint_text(v: int) -> str:
@@ -3754,14 +3986,14 @@ class MainWindow(QMainWindow):
             self.custom_pct.blockSignals(True)
             self.custom_pct.clear()
             self.custom_pct.blockSignals(False)
-        self._refresh_rows()
+        self._edit_video("scale_percent")
 
     def _on_custom_scale(self, text: str) -> None:
         if text.strip():
             self.scale_chips.clear_selection()
         else:
             self.scale_chips.set_value("100")
-        self._refresh_rows()
+        self._edit_video("scale_percent")
 
     def _scale_params(self) -> dict:
         txt = self.custom_pct.text().strip().lower().replace("*", "x").replace("×", "x")
@@ -3793,9 +4025,7 @@ class MainWindow(QMainWindow):
         if not m or not m.ok:
             self.compress_panel.note.setText("选择文件后显示输出规格")
             return
-        s = EncodeSettings(
-            encoder=self.enc_chips.value() or "hevc", **self._scale_params()
-        )
+        s = self._collect()
         w, h = compute_target(m, s)
         if w and h:
             # 跟「显示尺寸」比：竖拍视频存储的是横的，转正之后才是用户看到的方向
@@ -3849,9 +4079,8 @@ class MainWindow(QMainWindow):
         for btn in (self.btn_extract, self.btn_strip):
             btn.setVisible(idx == 0)
         # 队列的「导出格式 / 预计导出大小」两列按页签换口径，切页要重画
+        self.video_editor.show_selection()
         self._refresh_rows()
-        self._refresh_ai()
-        self._refresh_gif()
         self._sync_tray()
 
     def _refresh_ai(self) -> None:
@@ -3865,9 +4094,7 @@ class MainWindow(QMainWindow):
             return
         s = self._collect_ai()
         # AI 参数一变，队列里的「导出格式」和「预计导出大小」也得跟着重算
-        if self._tab == 1:
-            for path in self.files:
-                self._paint_row(path)
+
         vram = (self.env.vram_mb if self.env else 0) or 0
         profile = vram_profile(vram)
 
@@ -3928,15 +4155,7 @@ class MainWindow(QMainWindow):
         need = estimate_temp_bytes(m, s, inf, (tw, th))
         self._show_temp_alert(m, s, need, plan_warnings(m, s, profile))
 
-    def _refresh_ai_rows(self) -> None:
-        """AI 参数一变，队列里每行的「导出格式 / 预计大小」都要跟着重算。
 
-        只刷右侧面板不够 —— 用户改倍率时盯的是队列里那一列数字。之前这里
-        接的是 `_refresh_ai()`，于是面板说明变了、表格数字纹丝不动。
-        """
-        for path in self.files:
-            self._paint_row(path)
-        self._refresh_ai()
 
     def _show_temp_alert(
         self, m: MediaInfo, s: AiSettings, need: int, warns: list[str]
@@ -4012,6 +4231,20 @@ class MainWindow(QMainWindow):
             self.out_dir.setText(d)
 
     # ========================================================== 导出落点
+    def _pending_video_settings(self) -> dict[Path, EncodeSettings | AiSettings]:
+        result = {}
+        for path in self.files:
+            st = self._state(path)
+            if st.locked or st.phase != "ready":
+                continue
+            if self._tab == 1:
+                ai = self._ai_for(path)
+                if ai.has_upscale or ai.has_interp:
+                    result[path] = ai
+            else:
+                result[path] = self._encode_for(path)
+        return result
+
     def _ask_export(
         self, mode: str, default_name: str = "", count: int = 1
     ) -> ExportChoice | None:
@@ -4042,10 +4275,15 @@ class MainWindow(QMainWindow):
         }
         formats = None
         if mode == "video":
-            # 「保存类型」跟着当前页签的编码器走：视频压缩页看 enc_chips，
-            # AI 页看 ai_enc_chips —— 两页各有各的编码器，混用会给出错的选项。
-            enc = (self._collect_ai() if self._tab == 1 else self._collect()).encoder
-            formats = video_formats(enc)
+            # 同批可混用编码器，容器必须对每个待处理文件都有效。
+            configs = self._pending_video_settings()
+            if configs:
+                encoders = {s.encoder for s in configs.values()}
+                formats = [(k, text) for k, text in video_formats(next(iter(configs.values())).encoder)
+                           if all(k in containers_for(enc) for enc in encoders)]
+            else:
+                enc = (self._collect_ai() if self._tab == 1 else self._collect()).encoder
+                formats = video_formats(enc)
         elif mode == "gif":
             # GIF 没有第二个可选容器，保存类型这一栏不出现（和图片同一个道理）
             formats = [("gif", "GIF 动图 (*.gif)")]
@@ -4062,10 +4300,13 @@ class MainWindow(QMainWindow):
             # 图片 / GIF / 实况图的格式在面板上定死了，导出只决定落点，
             # 不再让人重复选一遍
             show_format=mode not in ("image", "gif", "live"),
+            count=count,
         )
         if choice is None:
             return None
-        self.out_dir.setText(str(choice.out_dir))
+        # 原文件夹模式只对本批生效，不把第一项的目录写进共享的「输出到」。
+        if choice.out_dir is not None:
+            self.out_dir.setText(str(choice.out_dir))
         return choice
 
     def _single_name(self, choice: ExportChoice, count: int) -> str | None:
@@ -4082,10 +4323,8 @@ class MainWindow(QMainWindow):
 
     def _named_output(self, default: Path) -> Path:
         """用户指定了单文件名就用它（重名自动挂序号），否则按默认规则。"""
-        if not self._single_out_name:
-            return default
-        stem, ext = Path(self._single_out_name).stem, Path(self._single_out_name).suffix
-        return unique_path(default.parent, stem, ext or default.suffix)
+        name = Path(self._single_out_name) if self._single_out_name else default
+        return unique_path(default.parent, name.stem, name.suffix or default.suffix)
 
     # ========================================================== 执行
     def _busy(self) -> bool:
@@ -4095,7 +4334,8 @@ class MainWindow(QMainWindow):
         但导出期间队列不该被改动，否则导出的内容和用户看到的不一致。
         """
         return (
-            self.runner.busy()
+            self._running
+            or self.runner.busy()
             or self.gif_runner.busy()
             or self.ai_runner.busy()
             or self.img_runner.busy()
@@ -4121,34 +4361,106 @@ class MainWindow(QMainWindow):
         else:
             self.btn_start.setText("开始压制")
 
+    def _begin_media_batch(self, choice: ExportChoice, paths) -> None:
+        # 授权只覆盖弹出保存对话框时的这一批文件，且不跨批次记忆。
+        states = self.img_states if self._page == 1 else self.states
+        self._originals = {p: states[p].extra.get("source_stamp") for p in paths} if choice.trash_original else {}
+        self._kept = 0
+        self._set_running(True)
+
+    def _track_output(self, src: Path, out: Path, size: tuple[int, int],
+                      duration: float = 0, audio_tracks: int = 0) -> None:
+        self._recycle = None
+        if src in self._originals:
+            self._recycle = RecycleRequest(src, self._originals[src], out, duration, size, audio_tracks)
+
+    def _stage_output(self, src: Path, out: Path, finish) -> Path | None:
+        # 所有管线启动前复核入队时的文件；不能用旧元数据处理同路径的新文件。
+        state = (self.img_states if self._page == 1 else self.states).get(src)
+        stamp = file_stamp(src)
+        if not state or stamp != state.extra.get("source_stamp") or (stamp is None and src in self._originals):
+            finish(False, i18n.tr("原文件已变化，请移除后重新添加"))
+            return None
+        try:
+            self._pending_output = PendingOutput(out)
+        except OSError as exc:
+            finish(False, str(exc))
+            return None
+        return self._pending_output.path
+
+    def _finish_output(self, ok: bool, msg: str, finish, stamp: Stamp | None = None,
+                       safe: bool = False) -> None:
+        pending, self._pending_output = self._pending_output, None
+        request, self._recycle = self._recycle, None
+        try:
+            if pending and ok and not self._stopping:
+                pending.publish(stamp)
+                if request:
+                    # 验证的是临时文件，提交后须在最终路径再次核对身份。
+                    if safe and replace(request, output=pending.target).recycle(stamp):
+                        msg = "原文件已移入回收站"
+                    else:
+                        self._kept += 1
+                        msg = "未能移入回收站，已保留原文件"
+        except OSError as exc:
+            ok, msg = False, str(exc)
+        finally:
+            if pending:
+                pending.close()
+        finish(ok, msg)
+
+    def _check_output(self, ok: bool, msg: str, finish) -> None:
+        request = self._recycle
+        if not ok or self._stopping or request is None:
+            self._finish_output(ok, msg, finish)
+            return
+        # 在执行器交还文件时记录身份，不接受核验线程启动期间被替换的成品。
+        produced = file_stamp(request.output)
+        self._verifying = True
+        self.current_label.setText(i18n.tr("正在核验成品…") + "　" + request.source.name)
+
+        def verify() -> None:
+            safe = False
+            try:
+                stamp = request.verify() if produced else None
+                if stamp != produced:
+                    stamp = None
+                if stamp:
+                    safe = request.source_is_safe()
+            except Exception:  # 探测异常时宁可不回收
+                stamp = None
+            self.emitter.verified.emit(request, stamp, finish, safe)
+
+        threading.Thread(target=verify, daemon=True).start()
+
+    def _on_verified(self, request: RecycleRequest, stamp: Stamp | None, finish, safe: bool) -> None:
+        if request is not self._recycle:
+            return
+        self._verifying = False
+        if self._stopping:
+            self._finish_output(False, "已停止", finish)
+        elif not stamp:
+            self._finish_output(False, "成品无法验证，已保留原文件", finish)
+        else:
+            # 多帧或附带视频的图片仍然输出静态成品，但必须保留原文件。
+            self._finish_output(True, "", finish, stamp, safe)
+
+    def _report_retained(self) -> None:
+        if self._kept:
+            self.stats_label.setText(self.stats_label.text() + " · " + i18n.tr("已保留 {} 个原文件").format(self._kept))
+
     def _set_running(self, running: bool) -> None:
+        # 包括两项之间的 QTimer 间隙，始终冻结队列，避免完成回调认错原文件。
+        self._running = running
+        if not running:
+            self._next_timer.stop()
+            if self._pending_output:
+                self._pending_output.close()
+                self._pending_output = None
+            self._originals.clear()
+            self._recycle = None
         for w in (
-            self.enc_chips,
-            self.mode_chips,
-            self.scale_chips,
-            self.audio_chips,
-            self.crf_slider,
-            self.br_spin,
-            self.out_dir,
-            self.ai_scale_chips,
-            self.ai_model_chips,
-            self.ai_interp_chips,
-            self.ai_denoise_chips,
-            self.ai_sharpen_chips,
-            self.ai_enc_chips,
-            self.gif_scale,
-            self.gif_colors,
-            self.gif_fps,
-            self.img_fmt_chips,
-            self.img_quality_slider,
-            self.img_side_chips,
-            self.img_side_input,
-            self.img_meta_chips,
-            self.img_ai_scale,
-            self.img_ai_model,
-            self.img_ai_fmt,
-            self.img_ai_denoise,
-            self.img_ai_sharpen,
+            self.tabs, self.img_tabs, self.table, self.img_table, self.out_dir,
             self.pdf_btn_add,
             self.pdf_btn_all,
             self.pdf_btn_clear,
@@ -4157,7 +4469,7 @@ class MainWindow(QMainWindow):
             self.pdf_zip_quality,
         ):
             w.setEnabled(not running)
-        self.btn_start.setEnabled(not running)
+        self.btn_start.setEnabled(not running and not self._scans)
         self.btn_cancel.setEnabled(running)
         # 工具和压制共用执行器，跑起来时互斥
         self.btn_extract.setEnabled(not running)
@@ -4228,6 +4540,8 @@ class MainWindow(QMainWindow):
             self._set_stage_marks(bounds)
 
     def _start(self) -> None:
+        if self._busy() or self._scans:
+            return
         if self._page == 3:
             self._start_live()
             return
@@ -4278,7 +4592,9 @@ class MainWindow(QMainWindow):
         self._export_container = choice.fmt
         self._single_out_name = self._single_name(choice, len(pending))
 
-        self.settings = self._collect()
+        self._video_batch = {
+            p: replace(self._encode_for(p), output_dir=str(choice.folder_for(p))) for p in pending
+        }
         self._index = -1
         self._cursor = 0
         self._ok = 0
@@ -4290,7 +4606,7 @@ class MainWindow(QMainWindow):
         self._mode = "encode"
         self._tool_jobs = []
         self._tool_cur = None
-        self._set_running(True)
+        self._begin_media_batch(choice, pending)
         self._set_progress(0)
         self._run_next()
 
@@ -4319,7 +4635,7 @@ class MainWindow(QMainWindow):
         pending = [
             p
             for p in self.files
-            if not self._state(p).locked and self._state(p).phase in ("ready", "done")
+            if not self._state(p).locked and self._state(p).phase in ("ready", "done") and p.is_file()
         ]
         if not pending:
             QMessageBox.information(
@@ -4329,23 +4645,20 @@ class MainWindow(QMainWindow):
                 "点行尾的「重提」可以把它们重新放回队列。",
             )
             return
-        for p in pending:
-            st = self._state(p)
-            if st.phase == "done":
-                st.phase, st.status, st.tip = "ready", "", ""
-
         choice = self._ask_export(
             "gif",
             default_name=pending[0].stem if len(pending) == 1 else "",
             count=len(pending),
         )
         if choice is None:
-            # 上面刚把 done 改成 ready，取消导出得还原，否则队列看着像没跑过
-            self._rebuild_list()
             return
-
-        self.gif_settings = self._collect_gif()
-        self.gif_settings.output_dir = str(choice.out_dir)
+        for p in pending:
+            st = self._state(p)
+            if st.phase == "done":
+                st.phase, st.status, st.tip = "ready", "", ""
+        self._video_batch = {
+            p: replace(self._gif_for(p), output_dir=str(choice.folder_for(p))) for p in pending
+        }
         self._single_out_name = self._single_name(choice, len(pending))
 
         self._index = -1
@@ -4357,7 +4670,7 @@ class MainWindow(QMainWindow):
         self._mode = "encode"
         self._tool_jobs = []
         self._tool_cur = None
-        self._set_running(True)
+        self._begin_media_batch(choice, pending)
         self._set_progress(0)
         self._run_next()
 
@@ -4467,11 +4780,21 @@ class MainWindow(QMainWindow):
         self._stopping = False
         self._sync_tray()
 
+    def _resume_queue(self) -> None:
+        if self._page == 1:
+            self._img_run_next()
+        elif self._mode == "ai":
+            self._run_ai_next()
+        elif self._mode == "encode":
+            self._run_next()
+        else:
+            self._run_tool_next()
+
     def _next_runnable(self) -> int | None:
         """从游标处找下一个该压的：跳过已锁定、已完成、已失败的。"""
         for i in range(self._cursor, len(self.files)):
             st = self._state(self.files[i])
-            if st.locked or st.phase != "ready":
+            if st.locked or st.phase != "ready" or self.files[i] not in self._video_batch:
                 continue
             return i
         return None
@@ -4506,39 +4829,45 @@ class MainWindow(QMainWindow):
             st.tip = info.error
             self._repaint_row(path)
             self._fail += 1
-            QTimer.singleShot(20, self._run_next)
+            self._next_timer.start(20)
             return
 
         self._set_progress(0)
 
-        if self._gif_run:
-            # GIF 是两遍：先落调色板，再按调色板映射。两条命令都交给
-            # GifRunner，它负责把两段的进度拼成一条 0-100% 的进度条。
-            gout = make_gif_output_path(path, self.gif_settings)
-            gout = self._named_output(gout)
+        settings = self._video_batch[path]
+        if isinstance(settings, GifSettings):
+            target = self._named_output(make_gif_output_path(path, settings))
+            gout = self._stage_output(path, target, self._on_finished)
+            if gout is None:
+                return
+            pal = palette_path(gout)
             cmd1, cmd2, gif_warns = build_gif_commands(
                 info,
-                self.gif_settings,
+                settings,
                 self.env.ffmpeg,
                 gout,
                 tonemap=bool(self.env.tonemap),
+                palette=pal,
             )
             if gif_warns:
                 note = "；".join(gif_warns)
                 st.extra["note"] = note
                 st.tip = note
                 self._repaint_row(path)
-            self.gif_runner.start(cmd1, cmd2, info.duration, palette_path(gout))
+            self._track_output(path, gout, gif_target(info, settings), info.video_duration or info.duration)
+            self.gif_runner.start(cmd1, cmd2, info.duration, pal)
             return
 
-        out = make_output_path(path, self.settings, self.settings.encoder)
-        out = self._named_output(out)
+        out = make_output_path(path, settings, settings.encoder)
+        out = self._stage_output(path, self._named_output(out), self._on_finished)
+        if out is None:
+            return
         res = build_command(
             info,
-            self.settings,
+            settings,
             self.env.ffmpeg,
             out,
-            caps=self._caps(self.settings.encoder),
+            caps=self._caps(settings.encoder),
         )
         if res.warnings:
             # 「HDR 转 SDR」这类降级必须让用户看得见，只写日志等于没说。
@@ -4547,6 +4876,8 @@ class MainWindow(QMainWindow):
             st.extra["note"] = note
             st.tip = note
             self._repaint_row(path)
+        self._track_output(path, out, (res.target_w, res.target_h), info.video_duration or info.duration,
+                           0 if settings.audio_mode == "none" else len(info.audio))
         self.runner.start(res.cmd, info.duration)
 
     def _caps(self, key: str) -> EncCaps:
@@ -4606,7 +4937,7 @@ class MainWindow(QMainWindow):
                 st.phase = "done"
                 st.status = "已转为 GIF" if self._gif_run else "已完成压制"
                 # 压制过程中记下的降级说明（HDR→SDR）在这里接力显示
-                st.tip = st.extra.pop("note", "")
+                st.tip = "\n".join(i18n.tr(t) for t in (st.extra.pop("note", ""), msg) if t)
                 self._ok += 1
             else:
                 st.phase = "failed"
@@ -4619,9 +4950,10 @@ class MainWindow(QMainWindow):
             self._finish_all()
             return
 
-        QTimer.singleShot(30, self._run_next)
+        self._next_timer.start(30)
 
     def _finish_all(self) -> None:
+        self._video_batch.clear()
         self._set_running(False)
         self._set_progress(100 if self._fail == 0 else self._progress_pct)
         if self._stopping:
@@ -4638,10 +4970,16 @@ class MainWindow(QMainWindow):
                 else:
                     head = "压制完成" if self._fail == 0 else "任务结束"
                 self.tray.notify(head, body)
+        self._report_retained()
         self._refresh_count()
 
     def _cancel(self) -> None:
         self._stopping = True
+        if self._verifying:
+            if self._recycle:
+                self._recycle.cancelled.set()
+            self.current_label.setText("正在停止…")
+            return
         if self.pdf_runner.busy():
             self.pdf_runner.cancel()
             self.current_label.setText("正在停止…")
@@ -4660,18 +4998,21 @@ class MainWindow(QMainWindow):
             self._img_finish()
         elif self._mode == "ai":
             self._finish_ai()
+        elif self._mode != "encode":
+            self._finish_tool()
         else:
             self._finish_all()
 
     # ========================================================== 图片处理
     def _on_img_tab_changed(self, idx: int) -> None:
         self.img_tab = idx
+        self.image_editor.show_selection()
         # 压缩完的图在「超分」页里不代表处理过 —— 两个页签是两套独立的操作。
         # 不重置的话，用户压完图切过来点开始会被拦一句「都已完成」，还得自己
         # 去点「重提所选」，纯属添堵。失败的保持失败，让他看得见原因。
         for p in self.img_files:
             st = self._img_state(p)
-            if st.phase == "done":
+            if st.phase == "done" and p.is_file():
                 st.phase, st.status, st.tip = "ready", "", ""
         self._update_start_text()
         # 「导出格式 / 预计导出大小」两列跟着页签变（压缩页看格式和长边，
@@ -4685,7 +5026,7 @@ class MainWindow(QMainWindow):
         不放系统临时目录：输出到机械盘/网络盘时，跨盘复制一个 20 MB 的 PNG
         比重新算一遍还慢。放同目录，用完立刻删。
         """
-        return out.with_name(out.stem + ".zzbox_up.png")
+        return unique_path(out.parent, out.stem + ".zzbox_up", ".png")
 
     def _start_images(self) -> None:
         if self._busy():
@@ -4701,9 +5042,13 @@ class MainWindow(QMainWindow):
             )
             return
 
-        s = self._collect_img()
-        if self.img_tab == 1:
-            if not s.has_ai:
+        batch = [
+            p for p in self.img_files
+            if not self._img_state(p).locked and self._img_state(p).phase == "ready"
+        ]
+        if self.img_tab == 1 and batch:
+            batch = [p for p in batch if self._image_for(p).has_ai]
+            if not batch:
                 QMessageBox.information(
                     self,
                     "没有启用超分",
@@ -4725,11 +5070,6 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        batch = [
-            p
-            for p in self.img_files
-            if not self._img_state(p).locked and self._img_state(p).phase == "ready"
-        ]
         if not batch:
             QMessageBox.information(
                 self,
@@ -4754,13 +5094,16 @@ class MainWindow(QMainWindow):
         for p in batch:
             st = self._img_state(p)
             st.phase, st.status, st.tip = "ready", "", ""
+        self._img_settings = {
+            p: replace(self._image_for(p), output_dir=str(choice.folder_for(p))) for p in batch
+        }
         self._img_batch = batch
         self._img_index = 0
         self._img_ok = 0
         self._img_fail = 0
         self._img_t0 = time.time()
         self._stopping = False
-        self._set_running(True)
+        self._begin_media_batch(choice, batch)
         self._set_progress(0)
         self._img_refresh_count()
         self._img_run_next()
@@ -4773,7 +5116,7 @@ class MainWindow(QMainWindow):
         """
         if not choice.filename:
             return None
-        s = self._collect_img()
+        s = self._image_for(src)
         if s.fmt != "keep":
             return f"{choice.filename}.{s.fmt}"
         info = self.img_cache.get(str(src)) or probe_image(src)
@@ -4798,19 +5141,14 @@ class MainWindow(QMainWindow):
                 self._img_index += 1
                 continue
 
-            s = self._collect_img()
-            # 单文件导出且用户起了名字 → 用它；否则按默认规则（_压缩 / _超分Nx）
-            out_path: Path | None = None
-            if self._single_out_name:
-                out_path = self._named_output(
-                    Path(s.output_dir or path.parent) / self._single_out_name
-                )
+            s = self._img_settings[path]
+            default = make_image_output_path(path, s, info, ai=s.has_ai)
+            out_path = self._stage_output(path, self._named_output(default), self._on_img_finished)
+            if out_path is None:
+                return
             if s.has_ai:
                 eng = self.engines.get("esrgan")
-                # 中间文件路径要提前算出来：build_ai_steps 需要它，
-                # 取消/失败时也要靠它删掉残留
-                probe_out = self._img_preview_output(path, s, info)
-                tmp = self._img_tmp_path(probe_out)
+                tmp = self._img_tmp_path(out_path)
                 steps, out, err = build_ai_steps(
                     self.env.ffmpeg,
                     eng.exe if eng else "",
@@ -4828,6 +5166,9 @@ class MainWindow(QMainWindow):
                 )
                 cleanups = []
             if err or not steps:
+                if self._pending_output is not None:
+                    self._pending_output.close()
+                    self._pending_output = None
                 st.phase, st.status, st.tip = "failed", "参数有误", err or "无法构造命令"
                 self._img_fail += 1
                 self._img_paint_row(path)
@@ -4838,20 +5179,14 @@ class MainWindow(QMainWindow):
             st.status = "处理中 0%"
             self.current_label.setText(f"正在处理　{path.name}")
             self._img_paint_row(path)
+            from app.core.image import target_size
+
+            factor = max(2, s.scale) if s.has_ai else 1
+            self._track_output(path, out, target_size(info, s, factor))
             self.img_runner.start(steps, cleanups)
             return
 
         self._img_finish()
-
-    def _img_preview_output(self, path: Path, s: ImageSettings, info: ImageInfo) -> Path:
-        """算出这张图的输出路径，只为了给中间文件找个同目录的落点。
-
-        真正的输出路径由 build_ai_steps 内部再算一遍（它还要处理重名），
-        这里不追求完全一致，只要落在同一个目录即可。
-        """
-        from app.core.image import make_output_path
-
-        return make_output_path(path, s, info, None, ai=True)
 
     def _on_img_progress(self, pct: int) -> None:
         total = max(1, len(self._img_batch))
@@ -4864,28 +5199,32 @@ class MainWindow(QMainWindow):
                 self._img_paint_row(path)
 
     def _on_img_finished(self, ok: bool, msg: str) -> None:
-        if self._stopping:
-            self._img_finish()
-            return
         if not (0 <= self._img_index < len(self._img_batch)):
             self._img_finish()
             return
         path = self._img_batch[self._img_index]
         st = self._img_state(path)
+        if self._stopping:
+            st.phase, st.status, st.tip = "failed", "已停止", "手动停止"
+            self._img_paint_row(path)
+            self._img_finish()
+            return
         if ok:
-            st.phase, st.status, st.tip = "done", "已完成", ""
+            st.phase, st.status, st.tip = "done", "已完成", msg
             self._img_ok += 1
         else:
             st.phase, st.status, st.tip = "failed", "失败", msg
             self._img_fail += 1
         self._img_paint_row(path)
         self._img_index += 1
-        self._img_run_next()
+        # 写入失败或源文件已变更时也逐项让出事件循环，避免递归和过期回调。
+        self._next_timer.start(0)
 
     def _img_finish(self) -> None:
         secs = time.time() - self._img_t0 if self._img_t0 else 0.0
         self._stopping = False
         self._img_batch = []
+        self._img_settings.clear()
         self._img_index = 0
         self._set_running(False)
         self._img_refresh_count()
@@ -4899,6 +5238,7 @@ class MainWindow(QMainWindow):
         else:
             self.current_label.setText("就绪")
             self.stats_label.setText("")
+        self._report_retained()
         self._sync_tray()
 
     # ========================================================== 音频工具
@@ -4941,6 +5281,7 @@ class MainWindow(QMainWindow):
         s = self._collect()
         jobs: list[dict] = []
         no_audio: list[str] = []
+        reserved: dict[Path, set[str]] = {}
         for r in rows:
             path = self.files[r]
             info = self.media_cache.get(str(path)) or probe_media(path)
@@ -4949,11 +5290,13 @@ class MainWindow(QMainWindow):
                 # 没有音轨（或读不出来）的项直接跳过，不打断整批
                 no_audio.append(path.name)
                 continue
+            ext = "m4a" if kind == "extract" else path.suffix
+            suffix = "" if kind == "extract" else "_无音轨"
+            out = self._tool_output_path(path, s, suffix, ext)
+            out = unique_path(out.parent, out.stem, out.suffix, reserved.setdefault(out.parent, set()))
             if kind == "extract":
-                out = self._tool_output_path(path, s, "", "m4a")
                 cmd = build_audio_extract_cmd(info, self.env.ffmpeg, "m4a", out)
             else:
-                out = self._tool_output_path(path, s, "_无音轨")
                 cmd = build_strip_audio_cmd(info, self.env.ffmpeg, out).cmd
             jobs.append(
                 {"path": path, "cmd": cmd, "duration": info.duration, "output": out}
@@ -5013,6 +5356,10 @@ class MainWindow(QMainWindow):
             self._repaint_row(path)
         self.current_label.setText(path.name)
         self.current_label.setToolTip(str(path))
+        out = self._stage_output(path, job["output"], self._on_tool_finished)
+        if out is None:
+            return
+        job["cmd"][-1] = str(out)
         self.runner.start(job["cmd"], job["duration"])
 
     def _on_tool_finished(self, ok: bool, msg: str) -> None:
@@ -5041,7 +5388,7 @@ class MainWindow(QMainWindow):
         if self._stopping:
             self._finish_tool()
             return
-        QTimer.singleShot(30, self._run_tool_next)
+        self._next_timer.start(30)
 
     def _finish_tool(self) -> None:
         verb = self.TOOL_DONE[self._mode]
@@ -5075,8 +5422,9 @@ class MainWindow(QMainWindow):
         if not self.env or not self.env.ffmpeg:
             return
 
-        s = self._collect_ai()
-        if not (s.has_upscale or s.has_interp):
+        pending = {p: s for p, s in self._pending_video_settings().items()
+                   if isinstance(s, AiSettings)}
+        if not pending and any(not st.locked and st.phase == "ready" for st in self.states.values()):
             QMessageBox.information(
                 self,
                 "没有启用增强",
@@ -5087,9 +5435,9 @@ class MainWindow(QMainWindow):
         missing: list[str] = []
         up = self.engines.get("esrgan")
         rife = self.engines.get("rife")
-        if s.has_upscale and not (up and up.ok):
+        if any(s.has_upscale for s in pending.values()) and not (up and up.ok):
             missing.append("超分引擎 realesrgan-ncnn-vulkan.exe")
-        if s.has_interp and not (rife and rife.ok):
+        if any(s.has_interp for s in pending.values()) and not (rife and rife.ok):
             missing.append("补帧引擎 rife-ncnn-vulkan.exe")
         if missing:
             QMessageBox.warning(
@@ -5108,11 +5456,6 @@ class MainWindow(QMainWindow):
             )
             return
 
-        pending = [
-            p
-            for p in self.files
-            if not self._state(p).locked and self._state(p).phase == "ready"
-        ]
         if not pending:
             QMessageBox.information(
                 self, "没有可处理的文件", "所有项目都已完成或被锁定。"
@@ -5121,17 +5464,17 @@ class MainWindow(QMainWindow):
 
         choice = self._ask_export(
             "video",
-            default_name=pending[0].stem if len(pending) == 1 else "",
+            default_name=next(iter(pending)).stem if len(pending) == 1 else "",
             count=len(pending),
         )
         if choice is None:
             return
         self._export_container = choice.fmt
         self._single_out_name = self._single_name(choice, len(pending))
-        s = self._collect_ai()
 
         # 先把所有待处理文件读一遍，算出临时空间的峰值需求
-        pairs: list[tuple[Path, MediaInfo]] = []
+        pairs: list[tuple[Path, MediaInfo, AiSettings]] = []
+        failures = 0
         worst = 0
         for path in pending:
             info = self.media_cache.get(str(path)) or probe_media(path)
@@ -5140,9 +5483,10 @@ class MainWindow(QMainWindow):
                 st = self._state(path)
                 st.phase, st.status, st.tip = "failed", "无法读取", info.error
                 self._repaint_row(path)
-                self._ai_fail += 1
+                failures += 1
                 continue
-            pairs.append((path, info))
+            s = replace(self._ai_for(path), output_dir=str(choice.folder_for(path)))
+            pairs.append((path, info, s))
             # 必须按推理倍率算：photo 模型请求 2× 也是 4× 推理，中间产物是
             # 4 倍尺寸的 PNG。按输出倍率估会低估好几倍，然后写到一半盘满。
             worst = max(
@@ -5153,15 +5497,22 @@ class MainWindow(QMainWindow):
             return
 
         need_mb = int(worst / 1048576 * 1.05) + 256
-        # 候选盘：输出目录（用户往往已在那个盘腾了空间）→ 系统临时目录
-        cands: list[Path] = []
-        if s.output_dir:
-            cands.append(Path(s.output_dir))
-        else:
-            cands.append(pairs[0][0].parent)
-        cands.append(Path(tempfile.gettempdir()))
-        root_dir = next((c for c in cands if free_space_mb(c) >= need_mb), None)
-        if root_dir is None:
+        # 临时帧可以共用一个工作区，但最终成品按每项各自的输出目录落盘。
+        cands = dict.fromkeys([*(Path(s.output_dir) for _, _, s in pairs), Path(tempfile.gettempdir())])
+        root = None
+        last_error = None
+        for root_dir in cands:
+            if free_space_mb(root_dir) < need_mb:
+                continue
+            try:
+                root = Path(tempfile.mkdtemp(prefix="zzbox_ai_", dir=str(root_dir)))
+                break
+            except OSError as exc:
+                last_error = exc  # 源目录不可写时，不应阻塞其他能正常输出的文件
+        if root is None:
+            if last_error is not None:
+                QMessageBox.warning(self, "无法创建临时目录", str(last_error))
+                return
             have = max(free_space_mb(c) for c in cands)
             QMessageBox.warning(
                 self,
@@ -5178,20 +5529,15 @@ class MainWindow(QMainWindow):
         if freed:
             self.stats_label.setText(f"已清理 {freed} 个残留临时目录")
 
-        try:
-            root = Path(tempfile.mkdtemp(prefix="zzbox_ai_", dir=str(root_dir)))
-        except OSError as exc:
-            QMessageBox.warning(self, "无法创建临时目录", f"{root_dir}\n{exc}")
-            return
-
         jobs: list[dict] = []
         vram = self.env.vram_mb or 0
-        for i, (path, info) in enumerate(pairs):
-            out_override = None
-            if self._single_out_name:
-                out_override = self._named_output(
-                    Path(s.output_dir or path.parent) / self._single_out_name
-                )
+        # AI 计划整批预先生成，此时前面的文件还没落盘，需额外预留名字。
+        reserved: dict[Path, set[str]] = {}
+        for i, (path, info, s) in enumerate(pairs):
+            default = make_ai_output_path(path, s, infer_scale(s), output_size(info, s))
+            name = Path(self._single_out_name) if self._single_out_name else default
+            used = reserved.setdefault(default.parent, set())
+            out_override = unique_path(default.parent, name.stem, name.suffix, used)
             plan = build_plan(
                 info,
                 s,
@@ -5205,6 +5551,7 @@ class MainWindow(QMainWindow):
                 st = self._state(path)
                 st.phase, st.status, st.tip = "failed", "无法规划", plan.error
                 self._repaint_row(path)
+                failures += 1
                 continue
             jobs.append({"path": path, "plan": plan})
 
@@ -5228,15 +5575,15 @@ class MainWindow(QMainWindow):
                 return
 
         self._ai_root = root
+        self._ai_lock = lock_workspace(root)
         self._ai_jobs = jobs
         self._ai_ok = 0
-        self._ai_fail = 0
+        self._ai_fail = failures
         self._index = -1
         self._stopping = False
         self._gif_run = False
         self._mode = "ai"
-        self.ai_settings = s
-        self._set_running(True)
+        self._begin_media_batch(choice, pending)
         self._set_progress(0)
         self._ai_stage_name = ""
         self.stats_label.setText("准备中…")
@@ -5260,7 +5607,15 @@ class MainWindow(QMainWindow):
         self.current_label.setText(path.name)
         self.current_label.setToolTip(str(path))
         self._set_progress(0)
-        self.ai_runner.start(job["plan"])
+        out = self._stage_output(path, Path(job["plan"].output), self._on_ai_finished)
+        if out is None:
+            return
+        plan = job["plan"]
+        info = self.media_cache[str(path)]
+        plan.stages[-1].cmd[-1] = str(out)
+        self._track_output(path, out, (plan.final_w, plan.final_h),
+                           info.video_duration or info.duration, len(info.audio))
+        self.ai_runner.start(plan)
 
     def _on_ai_stage(self, index: int, label: str) -> None:
         self._ai_stage_name = label
@@ -5298,7 +5653,7 @@ class MainWindow(QMainWindow):
             elif ok:
                 st.phase = "done"
                 st.status = "已增强"
-                st.tip = f"输出：{plan.output}"
+                st.tip = i18n.tr(f"输出：{plan.output}") + ("\n" + i18n.tr(msg) if msg else "")
                 self._ai_ok += 1
             else:
                 st.phase, st.status, st.tip = "failed", "失败", msg
@@ -5310,12 +5665,15 @@ class MainWindow(QMainWindow):
         if self._stopping:
             self._finish_ai()
             return
-        QTimer.singleShot(30, self._run_ai_next)
+        self._next_timer.start(30)
 
     def _finish_ai(self) -> None:
         self._mode = "encode"
         leftover = ""
         if self._ai_root is not None:
+            if self._ai_lock is not None:
+                self._ai_lock.unlock()
+                self._ai_lock = None
             gone = cleanup(str(self._ai_root))
             if not gone:
                 # 删不掉就说清楚在哪，别让用户白白丢几百 MB；
@@ -5343,4 +5701,5 @@ class MainWindow(QMainWindow):
                     f"成功 {self._ai_ok} · 失败 {self._ai_fail}",
                 )
         self._stopping = False
+        self._report_retained()
         self._refresh_count()

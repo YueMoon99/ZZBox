@@ -57,6 +57,7 @@ class RowState:
     status: str = ""        # 覆盖默认状态文字（如“压制中 42%”）
     tip: str = ""           # 悬停提示（失败原因等）
     extra: dict = field(default_factory=dict)
+    overrides: dict[int, object] = field(default_factory=dict)  # 当前文件按参数页签单独保存
 
     @property
     def dot_color(self) -> str:
@@ -317,6 +318,29 @@ class PropertyTabs(QWidget):
     def finish_tabs(self) -> None:
         """所有页签都加完后调用：补一个弹性空白，把页签压在左边。"""
         self.strip.finish()
+        self.scope = QLabel()
+        self.scope.setObjectName("hint")
+        self.strip.layout().addWidget(self.scope)
+        self.default_btn = QPushButton("编辑默认")
+        self.default_btn.setToolTip("取消选择，修改尚未单独设置的文件和新文件的参数")
+        self.reset_btn = QPushButton("恢复默认")
+        self.reset_btn.setToolTip("让所选文件重新跟随本页默认参数")
+        self.apply_btn = QPushButton("应用到全部")
+        self.apply_btn.setToolTip("用当前参数覆盖所有文件在本页的设置，并设为默认")
+        for btn in (self.default_btn, self.reset_btn, self.apply_btn):
+            btn.setObjectName("link")
+            btn.setCursor(Qt.PointingHandCursor)
+            self.strip.layout().addWidget(btn)
+
+    def set_scope(self, selected: int, custom: bool, has_files: bool) -> None:
+        if selected:
+            self.scope.setText(f"仅调整选中的 {selected} 项")
+        else:
+            self.scope.setText("默认参数 · 选中文件可单独调整")
+        self.default_btn.setVisible(bool(selected))
+        self.reset_btn.setVisible(bool(selected))
+        self.reset_btn.setEnabled(custom)
+        self.apply_btn.setVisible(has_files)
 
     def setCurrentWidget(self, widget: QWidget) -> None:
         self.setCurrentIndex(self.stack.indexOf(widget))
@@ -939,6 +963,8 @@ class QueueTable(QTableWidget):
         拖拽排序会打乱行与数据的对应关系，所以统一按「数据是唯一真相」处理：
         结构性变化一律整表重建。
         """
+        # 重排/追加时，选中状态按路径而非旧行号还原，新队列默认不选中任何行。
+        selected = {self.item(i, COL_NAME).data(Qt.UserRole) for i in self.selected_rows()}
         self.empty.setVisible(not paths)
         if not paths:
             self.empty.setGeometry(
@@ -966,13 +992,20 @@ class QueueTable(QTableWidget):
             )
             self.setCellWidget(i, COL_OPS, actions)
             cells.append(RowCells(items, actions))
+        if paths:
+            self.setCurrentCell(0, 0, QItemSelectionModel.NoUpdate)
+            for i, path in enumerate(paths):
+                if str(path) in selected:
+                    self.selectionModel().select(self.model().index(i, 0),
+                                                 QItemSelectionModel.Select | QItemSelectionModel.Rows)
+                    self.setCurrentCell(i, 0, QItemSelectionModel.NoUpdate)
         self.blockSignals(False)
         self._hover_row = -1
         self._sync_row_bg()
         return cells
 
     def render(self, cells: RowCells, st: RowState, *, src: str, out: str,
-               src_size: str, est: str) -> None:
+               src_size: str, est: str, tab: int = 0) -> None:
         items = cells.items
         dim = st.locked
 
@@ -981,13 +1014,19 @@ class QueueTable(QTableWidget):
         items[COL_SIZE].setText(src_size)
         items[COL_EST].setText(est)
 
-        items[COL_NAME].setForeground(QBrush(QColor(style.DIM if dim else style.TEXT)))
+        custom = tab in st.overrides
+        color = style.BLUE_LIGHT if custom else style.TEXT
+        items[COL_NAME].setForeground(QBrush(QColor(style.DIM if dim else color)))
         for col in (COL_SRC, COL_OUT):
             items[col].setForeground(QBrush(QColor(style.DIM if dim else style.MUTED)))
         items[COL_SIZE].setForeground(QBrush(QColor(style.DIM if dim else style.MUTED)))
         items[COL_EST].setForeground(QBrush(QColor(style.DIM if dim else style.TEXT)))
 
-        tip = st.tip or items[COL_NAME].data(Qt.UserRole) or ""
+        tip = items[COL_NAME].data(Qt.UserRole) or ""
+        if custom:
+            tip += "\n" + i18n.tr("已单独设置参数")
+        if st.tip:
+            tip += "\n" + i18n.tr(st.tip)
         for col in range(COL_OPS):
             items[col].setToolTip(tip)
         cells.actions.apply(st)

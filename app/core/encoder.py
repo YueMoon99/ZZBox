@@ -307,6 +307,9 @@ def build_command(
     filters: list[str] = []
     if need_scale:
         filters.append(f"scale={tw}:{th}:flags=lanczos")
+    if not s.scale_percent and s.custom_w and s.custom_h:
+        # 显式指定宽和高时按目标像素比例播放，而非用非方形像素拉回源比例。
+        filters.append("setsar=1")
 
     # NVENC 的 10bit 支持按代际分：H.264 要 Blackwell（RTX 50 系），HEVC 要 Pascal 起，
     # Maxwell 的 HEVC 只有 8bit。直接喂 10bit 会报 "No capable devices found" 并立刻退出

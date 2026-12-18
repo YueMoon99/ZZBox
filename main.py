@@ -502,7 +502,7 @@ def main() -> int:
 
     from app import i18n
     from app.ui import icons
-    from app.ui.main_window import MainWindow
+    from app.ui.main_window import APP_VERSION, MainWindow
     from app.ui.style import build_qss, pick_font
 
     _set_app_id()
@@ -511,6 +511,7 @@ def main() -> int:
     i18n.load()
     i18n.install()
     app.setApplicationName("ZZBox")
+    app.setApplicationVersion(APP_VERSION.lstrip("v"))
     # 注意：别再设 setApplicationDisplayName，Qt 会把它拼到标题后面变成
     # "舟舟工具箱（ZZBox） v0.9.1 - 舟舟工具箱（ZZBox）"，标题栏会显得重复
     # 标题栏/任务栏/Alt-Tab 都取这份图标

@@ -7,7 +7,7 @@
   3. 后台精确估算回来后，预估数字精确更新
   4. 矢量页（无位图）原因写「本页无位图（矢量/文字）」；
      图片已极小的页原因写「已极小」，不再含糊写「不可压缩」
-  5. 用真实的印刷设计稿 PDF（辉凌达必佳三折页）验证 3/4/5/7/8 页判定
+  5. 用八页混合文档（可用 ZZBOX_TEST_PDF 指定外部样本）验证 3/4/5/7/8 页判定
 
 跑法：python tools/test_pdf_badge_and_est.py
 """
@@ -32,8 +32,7 @@ from app.core.pdf_images import estimate_pdf, scan_pdf  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 from app.ui.page_grid import BADGE_ROLE, BADGE_TONE_ROLE  # noqa: E402
 
-WORK = Path(tempfile.gettempdir()) / "zzbox_badge_est"
-USER_PDF = Path(r"D:/Workbuddy Workspace/gpu-video-encoder") / "辉凌 达必佳3.75DA封套式+插页g 出血2mm-三折页 20261104.pdf"
+WORK = Path(tempfile.mkdtemp(prefix="zzbox_badge_est_"))
 _fails: list[str] = []
 
 
@@ -276,11 +275,21 @@ def main() -> int:
     mw.preview_compress_bytes = real_preview
 
     # ---------------------------------------------------------------- 5：真实用户 PDF
-    print("\n[4] 真实印刷设计稿 PDF（辉凌达必佳三折页）")
-    if not USER_PDF.exists():
-        check("找到用户 PDF", False, str(USER_PDF))
+    print("\n[4] 混合 PDF：照片、极小图与纯矢量页")
+    if os.environ.get("ZZBOX_TEST_PDF"):
+        mixed = Path(os.environ["ZZBOX_TEST_PDF"])
     else:
-        stats = estimate_pdf(USER_PDF, 78)
+        from pypdf import PdfWriter
+
+        mixed = WORK / "混合文档.pdf"
+        writer = PdfWriter()
+        for path in (photo, photo, tiny, vec, vec, photo, vec, vec):
+            writer.append(str(path))
+        writer.write(str(mixed))
+        writer.close()
+    stats = estimate_pdf(mixed, 78)
+    check("八页混合样本完整", len(stats) >= 8, str(len(stats)))
+    if len(stats) >= 8:
         # 用户说 3/4/5/7/8 页不可压缩 —— 1-indexed → 0-indexed 2/3/4/6/7
         for p1 in (3, 4, 5, 7, 8):
             st = stats[p1 - 1]

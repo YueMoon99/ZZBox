@@ -142,7 +142,9 @@ def probe_image(path: str | Path) -> ImageInfo:
 
     cmd = [
         ffprobe, "-v", "quiet", "-print_format", "json",
-        "-show_format", "-show_streams", str(src),
+        "-read_intervals", "%+#1", "-show_entries",
+        "stream=codec_type,width,height,pix_fmt:stream_side_data=rotation:frame_side_data=rotation",
+        str(src),
     ]  # fmt: skip
     try:
         r = subprocess.run(
@@ -173,10 +175,12 @@ def probe_image(path: str | Path) -> ImageInfo:
         info.height = _to_int(st.get("height"))
         info.alpha = (st.get("pix_fmt") or "").lower() in _ALPHA_PIX
         # 新版 ffprobe 把 EXIF 方向折成 rotation side data
-        for sd in st.get("side_data_list", []) or []:
+        # 手机 JPEG 的方向通常只在首帧，不在 stream 上。
+        frames = data.get("frames") or [{}]
+        for sd in frames[0].get("side_data_list") or st.get("side_data_list") or []:
             rot = _to_int(sd.get("rotation"))
             if rot:
-                info.rotation = abs(rot) % 360
+                info.rotation = (-rot) % 360
         break
 
     if not info.width:
@@ -214,11 +218,6 @@ class ImageSettings:
 # ---------------------------------------------------------------- 尺寸
 
 
-def _even(v: int) -> int:
-    """yuv420p 要求偶数边长。奇数会让 ffmpeg 报错或悄悄裁一列。"""
-    return max(2, v - (v % 2))
-
-
 def out_format(info: ImageInfo, s: ImageSettings) -> str:
     """最终输出格式：keep 时跟源走，源不可写就退到 png。"""
     if s.fmt != "keep":
@@ -245,7 +244,8 @@ def target_size(info: ImageInfo, s: ImageSettings, factor: int = 1) -> tuple[int
         k = s.max_side / max(w, h)
         w, h = w * k, h * k
     # 缩到长边上限时会得到小数，ffmpeg 的 scale 不接受 640.0 这种写法
-    return _even(int(round(w))), _even(int(round(h)))
+    # 静态图像不要求偶数边；保持原样时不能偷偷裁掉最后一行/列。
+    return max(1, round(w)), max(1, round(h))
 
 
 def infer_scale(s: ImageSettings) -> int:
@@ -294,6 +294,12 @@ def _rotate_filter(rotation: int) -> str:
     if rotation == 270:
         return "transpose=2"
     return ""
+
+
+# 不只是去掉 Alpha：透明区域的 RGB 可能是黑色，半透明边缘也要按比例混白。
+_WHITE_MATTE = "format=gbrap,geq=" + ":".join(
+    f"{c}='255-(255-{c}(X,Y))*alpha(X,Y)/255'" for c in "rgb"
+) + ":a=255:interpolation=nearest"
 
 
 def _encode_args(fmt: str, s: ImageSettings, keep_alpha: bool) -> list[str]:
@@ -419,14 +425,12 @@ def build_compress_steps(
         return [], Path(), "无法读取图片尺寸"
 
     vf: list[str] = []
-    rot = _rotate_filter(info.rotation)
-    if rot:
-        vf.append(rot)
+    # FFmpeg 解码原片时已按 EXIF 转正，不能再手动旋转一次。
     if (w, h) != info.view_size:
         vf.append(f"scale={w}:{h}:flags=lanczos")
     if fmt in ("jpg", "jpeg") and info.alpha:
         # JPG 没有 alpha 通道：直接编会得到黑底，先摊到白底上
-        vf.append("format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a=255")
+        vf.append(_WHITE_MATTE)
     filt = ",".join(vf) if vf else "null"
 
     out = Path(out_path) if out_path is not None else make_output_path(src, s, info)
@@ -486,7 +490,7 @@ def build_ai_steps(
     if sharp:
         vf.append(sharp)
     if out_format(info, s) in ("jpg", "jpeg") and info.alpha:
-        vf.append("format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a=255")
+        vf.append(_WHITE_MATTE)
     filt = ",".join(vf) if vf else "null"
 
     out = Path(out_path) if out_path is not None else make_output_path(

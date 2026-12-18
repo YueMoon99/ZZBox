@@ -52,9 +52,9 @@ ZZBox 通过 **子进程调用命令行** 使用 FFmpeg（`subprocess` 执行 `f
 
 **上游源码**：<https://ffmpeg.org/download.html> · 镜像 <https://git.ffmpeg.org/ffmpeg.git>
 
-### 想彻底避开这些义务
+### 再分发说明
 
-用 **lite 包**：不内附 FFmpeg，由使用者自行准备（放进 `bin\` 或加到 PATH）。此时你分发的只有 MIT 授权的 ZZBox，GPL 义务不适用于你。
+Windows x64 便携包附带 FFmpeg 与 FFprobe。再分发该压缩包时，请同时保留许可证、版权声明及对应的源码获取信息，并遵守所附各组件的许可条款。
 
 ---
 

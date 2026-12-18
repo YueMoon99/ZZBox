@@ -144,10 +144,11 @@ def build_gif_commands(
     ffmpeg: str,
     output: Path,
     tonemap: bool = True,
+    palette: Path | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """返回 (第一遍 palettegen, 第二遍 paletteuse, 警告)。"""
     src = Path(media.path)
-    pal = palette_path(output)
+    pal = palette or palette_path(output)
     chain = _chain(media, s, tonemap)
     n = s.color_count()
     warnings: list[str] = []
