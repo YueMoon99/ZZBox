@@ -4587,7 +4587,7 @@ class MainWindow(QMainWindow):
             self._originals.clear()
             self._recycle = None
         for w in (
-            self.tabs, self.img_tabs, self.table, self.img_table, self.out_dir,
+            self.tabs, self.img_tabs, self.out_dir,
             self.pdf_btn_add,
             self.pdf_btn_all,
             self.pdf_btn_clear,
@@ -4596,6 +4596,11 @@ class MainWindow(QMainWindow):
             self.pdf_zip_quality,
         ):
             w.setEnabled(not running)
+        # 队列表不能随任务一起 setEnabled(False)：Qt 会把禁用控件上的滚轮
+        # 也一并丢弃，压制 / 处理跑起来后列表就翻不动了。改成冻结修改类
+        # 操作（拖拽排序、行内按钮、点选、按键删除），滚动照常。
+        self.table.set_busy(running)
+        self.img_table.set_busy(running)
         self.btn_start.setEnabled(not running and not self._scans)
         self.btn_cancel.setEnabled(running)
         # 工具和压制共用执行器，跑起来时互斥

@@ -723,6 +723,17 @@ class RowActions(QWidget):
             return True
         return super().eventFilter(obj, event)
 
+    def set_busy(self, busy: bool) -> None:
+        """队列冻结（压制 / 处理进行中）：只把三个操作按钮置灰。
+
+        控件本身不能 setEnabled(False)：Qt 会连同滚轮事件一起丢掉
+        （QWidget::event 对禁用控件的 Wheel 直接 return false），光标停在
+        操作列上就又翻不动队列了。这里禁用按钮、保留控件，滚轮继续由
+        eventFilter / wheelEvent 交给表格滚动条。
+        """
+        for btn in (self.btn_lock, self.btn_retry, self.btn_del):
+            btn.setEnabled(not busy)
+
     def set_selected(self, on: bool) -> None:
         """记下选中态。
 
@@ -982,6 +993,10 @@ class QueueTable(QTableWidget):
         # 拖拽预览的热点：按下时指针在视口里的横坐标
         self._drag_press_x = -1
 
+        # 冻结态（压制 / 处理进行中）：表格仍启用（滚轮还得靠它滚），
+        # 只是不让点选、拖拽排序、按键删除和每行的操作按钮生效
+        self._busy = False
+
         # 拖动排序的落点提示线：单独一个薄条压在视口最上层。
         # 不能靠视口自绘 —— 操作列的 cellWidget 是视口的子控件，子控件永远
         # 画在父控件之后，线到了那一列就会被盖掉，只剩两侧各 10px 的碎点。
@@ -1126,6 +1141,8 @@ class QueueTable(QTableWidget):
                 self.setItem(i, col, item)
                 items.append(item)
             actions = RowActions(path)
+            if self._busy:
+                actions.set_busy(True)
             actions.hover_changed.connect(
                 lambda _p, on, r=i: self._set_hover_row(r if on else -1)
             )
@@ -1204,6 +1221,37 @@ class QueueTable(QTableWidget):
             COL_ACTUAL: f"共 {actual}" if actual else "",
         }
         self._hh.set_totals({c: i18n.tr(t) for c, t in labels.items() if t})
+
+    # ------------------------------------------------------------------ 冻结
+    def set_busy(self, busy: bool) -> None:
+        """压制 / 处理进行中：冻结队列的「修改」交互，但保持表格启用。
+
+        以前主窗口在任务开始时直接对整个表格 setEnabled(False)，结果 Qt 把
+        禁用控件上的滚轮事件也一并丢掉（QWidget::event 里 !isEnabled() 时
+        Wheel 直接 return false），于是任务一跑起来队列就上下翻不动、没跑
+        的时候却好好的。现在换个做法：表格保持启用，只关掉拖拽排序与每行
+        操作按钮，并在鼠标 / 键盘事件里挡掉点选与删除，滚轮照常滚动。
+        """
+        busy = bool(busy)
+        if busy == self._busy:
+            return
+        self._busy = busy
+        self.setDragEnabled(not busy)
+        self.setAcceptDrops(not busy)
+        if busy:
+            self._cancel_rubber()
+            self._hide_drop_line()
+        for r in range(self.rowCount()):
+            w = self.cellWidget(r, COL_OPS)
+            if isinstance(w, RowActions):
+                w.set_busy(busy)
+
+    def _cancel_rubber(self) -> None:
+        if self._rb is not None:
+            self._rb.hide()
+            self._rb.deleteLater()
+            self._rb = None
+            self._rb_base.clear()
 
     # ------------------------------------------------------------------ 滚轮
     def route_wheel(self, event) -> bool:
@@ -1328,6 +1376,10 @@ class QueueTable(QTableWidget):
         super().leaveEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            # 冻结期间按键一律不生效：焦点若恰好还在表上，Delete 不能删队列
+            event.accept()
+            return
         # Delete 删除选中行；具体怎么删（跳过正在处理的、刷新计数）归主窗口
         if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.selected_rows():
             self.delete_pressed.emit()
@@ -1343,6 +1395,8 @@ class QueueTable(QTableWidget):
         的表格上渲出来是个错位的蓝色空框，挂在指针右边一大截。这里改成把被拖的
         那一行截下来做成半透明小预览卡，热点钉在按下位置，稳稳跟在指针下。
         """
+        if self._busy:
+            return
         rows = self.selected_rows()
         if not rows:
             return
@@ -1385,7 +1439,17 @@ class QueueTable(QTableWidget):
         p.end()
         return out
 
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            # 冻结时点击不改选中、不拉框选（滚轮不受影响，见 route_wheel）
+            event.accept()
+            return
         # 在空白区按下：拉橡皮筋框选。Qt 自带的框选会被拖拽重排抢走鼠标，
         # 这里自己接管，行为反而更接近资源管理器。
         self._drag_press_x = int(event.position().x())
@@ -1405,6 +1469,11 @@ class QueueTable(QTableWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            # 只更新悬停高亮，不进入框选 / 拖拽；滚轮滚动不需要按着鼠标
+            self._set_hover_row(self.rowAt(event.position().toPoint().y()))
+            event.accept()
+            return
         if self._rb is not None:
             rect = QRect(self._rb_origin, event.position().toPoint()).normalized()
             self._rb.setGeometry(rect)
@@ -1415,11 +1484,11 @@ class QueueTable(QTableWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            event.accept()
+            return
         if self._rb is not None:
-            self._rb.hide()
-            self._rb.deleteLater()
-            self._rb = None
-            self._rb_base.clear()
+            self._cancel_rubber()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1448,6 +1517,9 @@ class QueueTable(QTableWidget):
 
     # ------------------------------------------------------------------
     def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._busy:
+            event.ignore()
+            return
         super().dragMoveEvent(event)
         if event.source() is not self:
             self._hide_drop_line()
@@ -1494,6 +1566,9 @@ class QueueTable(QTableWidget):
 
     def dropEvent(self, event) -> None:  # noqa: N802
         self._hide_drop_line()
+        if self._busy:
+            event.ignore()
+            return
         # 从资源管理器拖文件进来时，交给主窗口统一处理，别被表格吞掉
         if event.source() is not self:
             event.ignore()

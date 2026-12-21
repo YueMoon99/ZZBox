@@ -8,8 +8,10 @@
   3. 「原始大小 / 预计导出大小 / 实际导出大小」三列表头带本列合计，且随
      行状态实时重算（完成、重提、删除都会变）
   4. 重提 / 新一次任务开始，实际大小回到 -
-  5. 运行中（进度不停刷新）滚轮仍能上下翻：事件落到表格、操作列单元格、
-     操作列里的按钮上都一样
+  5. 运行中（队列冻结、进度不停刷新）滚轮仍能上下翻：事件落到表格、
+     操作列单元格、操作列里的按钮上都一样；冻结期间点击不改选中、
+     拖拽不影响排序、按键不删队列
+  5b. 图片队列共用同一实现，运行中同样可滚
   6. PDF 页面格墙普通滚轮照常滚动（Ctrl+滚轮才是缩放）
 
 跑法：python tools/test_actual_size_totals_wheel.py
@@ -30,8 +32,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QFont, QWheelEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QFont, QKeyEvent, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app import i18n  # noqa: E402
@@ -277,7 +279,7 @@ def main() -> int:
     w._set_mode(0)
     pump(app, 0.1)
 
-    print("== 运行中滚轮 ==")
+    print("== 运行中滚轮（表格冻结态） ==")
     # 42 行，模拟压缩中不断刷新进度
     w.files.clear()
     w.states.clear()
@@ -286,10 +288,26 @@ def main() -> int:
     files = fill_video_queue(w, 42)
     pump(app, 0.1)
     bar = t.verticalScrollBar()
+    acts = t.cellWidget(0, COL_OPS)
     check("42 行时出现可滚动范围", bar.maximum() > 0, f"max={bar.maximum()}")
+
+    # 真正的运行态：_set_running(True) 冻结队列。以前是把整张表
+    # setEnabled(False)，Qt 连同滚轮事件一起丢掉，运行中就翻不动了。
+    w._set_running(True)
+    pump(app, 0.1)
+    check("运行中表格保持启用（不再整表禁用）", t.isEnabled() and w._running)
+    check("运行中滚动条仍可用", bar.isEnabled(), str(bar.isEnabled()))
+    check(
+        "运行中操作列三个按钮置灰（锁定 / 重提 / 删除）",
+        not acts.btn_lock.isEnabled()
+        and not acts.btn_retry.isEnabled()
+        and not acts.btn_del.isEnabled(),
+    )
+    check("运行中禁止拖拽排序", not t.dragEnabled() and not t.acceptDrops())
 
     run_st = w._state(files[0])
     run_st.phase = "running"
+    bar.setValue(0)
     v0 = bar.value()
     ok_table = True
     for i in range(4):
@@ -301,23 +319,74 @@ def main() -> int:
             ok_table = False
     check("运行中（进度刷新）滚轮发给表格可滚动", ok_table and bar.value() > v0, f"{v0} -> {bar.value()}")
 
-    acts = t.cellWidget(0, COL_OPS)
     before = bar.value()
     QApplication.sendEvent(acts, wheel(-120))
     check("运行中滚轮落在操作列单元格上可滚动", bar.value() > before, f"{before} -> {bar.value()}")
 
     before = bar.value()
-    QApplication.sendEvent(acts.btn_lock, wheel(120))
-    check("滚轮落在按钮上也能滚（向上）", bar.value() < before, f"{before} -> {bar.value()}")
+    QApplication.sendEvent(acts.btn_lock, wheel(-120))
+    check("运行中滚轮落在置灰的锁定按钮上也能滚", bar.value() > before, f"{before} -> {bar.value()}")
 
-    # 行内状态文字（QLabel）：滚轮事件经 QApplication 冒泡到 RowActions 再进表格
+    before = bar.value()
+    QApplication.sendEvent(acts.btn_del, wheel(120))
+    check("运行中滚轮落在置灰的删除按钮上也能滚（向上）", bar.value() < before, f"{before} -> {bar.value()}")
+
     before = bar.value()
     QApplication.sendEvent(acts.status, wheel(-120))
+    check("运行中滚轮落在状态文字上也能滚", bar.value() > before, f"{before} -> {bar.value()}")
+
+    # 冻结期间：点击不改选中、按钮点了没反应、Delete 不删队列
+    bar.setValue(0)
+    t.clearSelection()
+    pump(app, 0.05)
+    pt = QPointF(80, max(4, t.rowViewportPosition(3) + 12))
+    for typ in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+        md = QMouseEvent(
+            typ, pt, t.viewport().mapToGlobal(pt), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        )
+        QApplication.sendEvent(t.viewport(), md)
+    pump(app, 0.05)
+    check("冻结期间点击行不改选中", w._selected_rows() == [], str(w._selected_rows()))
+
+    locked0 = w._state(files[0]).locked
+    acts.btn_lock.click()
+    acts.btn_del.click()
+    pump(app, 0.05)
     check(
-        "滚轮落在状态文字上也能滚",
-        bar.value() > before,
-        f"{before} -> {bar.value()}",
+        "冻结期间点行内按钮无效（不锁定、不删除）",
+        w._state(files[0]).locked == locked0 and len(w.files) == 42,
+        f"locked {locked0}->{w._state(files[0]).locked} files={len(w.files)}",
     )
+
+    before_n = len(w.files)
+    QApplication.sendEvent(t, QKeyEvent(QEvent.KeyPress, Qt.Key_Delete, Qt.NoModifier))
+    pump(app, 0.05)
+    check("冻结期间 Delete 键不删队列", len(w.files) == before_n == 42, str(len(w.files)))
+
+    # 任务结束：解冻，按钮与拖拽恢复，滚轮照旧
+    w._set_running(False)
+    pump(app, 0.1)
+    check(
+        "任务结束后解冻：按钮可用、可拖拽",
+        acts.btn_lock.isEnabled() and acts.btn_del.isEnabled()
+        and t.dragEnabled() and t.acceptDrops(),
+    )
+    bar.setValue(0)
+    QApplication.sendEvent(t.viewport(), wheel(-120))
+    check("任务结束后滚轮仍然正常", bar.value() > 0, str(bar.value()))
+
+    t.clearSelection()
+    pump(app, 0.05)
+    pt = QPointF(80, max(4, t.rowViewportPosition(2) + 12))
+    for typ in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+        md = QMouseEvent(
+            typ, pt, t.viewport().mapToGlobal(pt), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier
+        )
+        QApplication.sendEvent(t.viewport(), md)
+    pump(app, 0.05)
+    check("任务结束后点击行能正常选中", w._selected_rows() != [], str(w._selected_rows()))
+    t.clearSelection()
+    pump(app, 0.05)
 
     # 图片队列同一实现，同样可滚（先切到图片工作台，隐藏页没有滚动范围）
     w._set_mode(1)
@@ -326,16 +395,31 @@ def main() -> int:
         p = WORK / f"图批量_{i:02d}.png"
         p.write_bytes(b"\x00")
         w.img_files.append(p)
-        from app.ui.widgets import RowState
+        from app.ui.widgets import RowState as _RS
 
-        w.img_states[p] = RowState()
+        w.img_states[p] = _RS()
     w._img_rebuild()
     pump(app, 0.1)
     ibar = w.img_table.verticalScrollBar()
-    ibefore = ibar.value()
     iacts = w.img_table.cellWidget(0, COL_OPS)
+    w._set_running(True)
+    pump(app, 0.1)
+    check(
+        "图片队列运行中同样保持启用、按钮置灰",
+        w.img_table.isEnabled() and not iacts.btn_del.isEnabled(),
+    )
+    ibar.setValue(0)
+    ibefore = ibar.value()
+    QApplication.sendEvent(w.img_table.viewport(), wheel(-120))
+    check("图片队列运行中滚轮发给表格可滚", ibar.value() > ibefore, f"{ibefore} -> {ibar.value()}")
+    ibefore = ibar.value()
     QApplication.sendEvent(iacts.status, wheel(-120))
-    check("图片队列运行态（同理）滚轮可滚", ibar.value() > ibefore, f"{ibefore} -> {ibar.value()}")
+    check("图片队列运行中滚轮落在状态文字上可滚", ibar.value() > ibefore, f"{ibefore} -> {ibar.value()}")
+    ibefore = ibar.value()
+    QApplication.sendEvent(iacts.btn_retry, wheel(120))
+    check("图片队列运行中滚轮落在置灰按钮上也能滚", ibar.value() < ibefore, f"{ibefore} -> {ibar.value()}")
+    w._set_running(False)
+    pump(app, 0.1)
     w._set_mode(0)
     pump(app, 0.1)
 
@@ -397,19 +481,30 @@ def main() -> int:
         w._ask_export = _fake_ask
         w._start()
         mid_ok = None
+        mid_frozen = None
         t0 = time.time()
         while time.time() - t0 < 40:
             app.processEvents()
             st = w._state(src)
             if st.phase == "running" and mid_ok is None:
                 mid_ok = t.item(0, COL_ACTUAL).text() == ACTUAL_PLACEHOLDER
+                mid_frozen = (
+                    w._running
+                    and t.isEnabled()
+                    and not t.cellWidget(0, COL_OPS).btn_del.isEnabled()
+                )
             if st.phase != "running" and not w._busy():
                 # 要么已完成要么失败，退出等真正的 done/failed
                 if st.phase in ("done", "failed"):
                     break
             time.sleep(0.01)
         st = w._state(src)
+        check("真实压制过程中队列冻结但表格保持启用（滚轮可用）", mid_frozen is True, str(mid_frozen))
         check("真实压制成功完成", st.phase == "done", f"phase={st.phase} tip={st.tip}")
+        check(
+            "真实压制结束后队列解冻（按钮恢复可用）",
+            t.cellWidget(0, COL_OPS).btn_del.isEnabled(),
+        )
         check("压制过程中实际大小显示 -（旧值已清）", mid_ok is True, str(mid_ok))
         outs = list(out_dir.rglob("*.mp4"))
         check("产出文件已写盘", bool(outs), str([p.name for p in outs]))
