@@ -7,7 +7,7 @@
 Windows 上用的本地小工具：压视频、转码、AI 超分补帧、压图片、拼 PDF、做手机相册认得的实况照片。
 不用装 Python，不用上传文件，双击就能跑。
 
-![Release](https://img.shields.io/badge/release-v0.9.1-2f6fed)
+![Release](https://img.shields.io/badge/release-v0.9.2-2f6fed)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 ![License](https://img.shields.io/badge/license-MIT-3da639)
 
@@ -26,7 +26,7 @@ B站 / YouTube 相关视频的评论区我也都看。软件右上角的问号�
 
 ## 下载
 
-下载 [ZZBox-v0.9.1-win64.zip](https://github.com/YueMoon99/ZZBox/releases/download/v0.9.1/ZZBox-v0.9.1-win64.zip)（Windows x64，约 200 MB），完整解压到新目录，双击 `ZZBox.exe`。已包含 FFmpeg、FFprobe、Real-ESRGAN 和 RIFE。
+下载 [ZZBox-v0.9.2-win64.zip](https://github.com/YueMoon99/ZZBox/releases/download/v0.9.2/ZZBox-v0.9.2-win64.zip)（Windows x64，约 200 MB），完整解压到新目录，双击 `ZZBox.exe`。已包含 FFmpeg、FFprobe、Real-ESRGAN 和 RIFE。
 
 从 v0.9.0 升级：联网启动后，点击绿色版本提示打开下载页。若未显示，右键版本号选择「立即检查更新」，或者直接前往 [Releases](https://github.com/YueMoon99/ZZBox/releases/latest)。
 
@@ -124,7 +124,7 @@ image compression, PDF assembly, and Motion Photo making. Everything runs locall
 
 Screenshots above are the real UI, no mockups.
 
-Download [ZZBox-v0.9.1-win64.zip](https://github.com/YueMoon99/ZZBox/releases/download/v0.9.1/ZZBox-v0.9.1-win64.zip), extract the entire archive to a new folder and run `ZZBox.exe`. FFmpeg and both AI engines are included.
+Download [ZZBox-v0.9.2-win64.zip](https://github.com/YueMoon99/ZZBox/releases/download/v0.9.2/ZZBox-v0.9.2-win64.zip), extract the entire archive to a new folder and run `ZZBox.exe`. FFmpeg and both AI engines are included.
 
 Drop a folder onto Video or Images to search all subfolders. Select rows to customize settings or clear the selection to edit defaults. For batch exports, select **Save to each file’s original folder** to place results beside their sources. Existing files are never overwritten. Moving originals to the Recycle Bin is opt-in per export, after each successful output is checked.
 

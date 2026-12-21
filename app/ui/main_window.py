@@ -139,6 +139,7 @@ from app.ui.page_grid import PageGrid
 from app.ui.queue_settings import QueueEditor, VideoSettings
 from app.ui.tray import Tray
 from app.ui.widgets import (
+    ACTUAL_PLACEHOLDER,
     ChipGroup,
     OptionPanel,
     PropertyTabs,
@@ -148,7 +149,7 @@ from app.ui.widgets import (
 )
 
 APP_TITLE = "舟舟工具箱（ZZBox）"
-APP_VERSION = "v0.9.1"
+APP_VERSION = "v0.9.2"
 
 # 厂商 → 顶栏状态灯的配色。绿=绿厂，红=A 卡，蓝=英特尔（含核显）
 VENDOR_COLOR = {
@@ -273,6 +274,8 @@ class MainWindow(QMainWindow):
         self.rows: list[RowCells] = []
         self.states: dict[Path, RowState] = {}
         self.media_cache: dict[str, MediaInfo] = {}
+        # 每行最近一次算出的（原始字节, 预计字节），给表头合计求和用
+        self._row_nums: dict[Path, tuple[int | None, int | None]] = {}
         self._index = -1
         self._cursor = 0
         self._ok = 0
@@ -317,6 +320,7 @@ class MainWindow(QMainWindow):
         self.img_files: list[Path] = []
         self.img_rows: list[RowCells] = []
         self.img_states: dict[Path, RowState] = {}
+        self._img_row_nums: dict[Path, tuple[int | None, int | None]] = {}
         self.img_cache: dict[str, ImageInfo] = {}
         self._img_batch: list[Path] = []
         self._img_index = 0
@@ -2999,11 +3003,17 @@ class MainWindow(QMainWindow):
             return -1
 
     def _img_row_texts(self, path: Path) -> tuple[str, str, str, str]:
+        """兼容旧调用方：只要四列文字，不要字节数。"""
+        return self._img_row_data(path)[:4]
+
+    def _img_row_data(
+        self, path: Path
+    ) -> tuple[str, str, str, str, int | None, int | None]:
         info = self.img_cache.get(str(path))
         if info is None:
-            return "读取中…", "—", "—", "—"
+            return "读取中…", "—", "—", "—", None, None
         if not info.ok:
-            return "—", "—", human_size(info.size), "—"
+            return "—", "—", human_size(info.size), "—", info.size, None
         s = self._image_for(path)
         # 这一列只有 200px，放「尺寸 · 格式」刚好；plan_summary 那串带
         # 「4× 推理」的完整说明留给面板，塞进表格会被中间省略成
@@ -3013,41 +3023,77 @@ class MainWindow(QMainWindow):
         factor = max(2, s.scale) if s.has_ai else 1
         w, h = target_size(info, s, factor)
         out = f"{w}×{h} · {out_format(info, s).upper()}" if w and h else "—"
-        est = human_size(estimate_output_bytes(info, s, factor))
-        return f"{info.resolution_text} · {info.fmt_text}", out, human_size(info.size), est
+        est_b = estimate_output_bytes(info, s, factor)
+        return (
+            f"{info.resolution_text} · {info.fmt_text}",
+            out,
+            human_size(info.size),
+            human_size(est_b),
+            info.size,
+            est_b,
+        )
 
     def _img_paint_row(self, path: Path) -> None:
         idx = self._img_index_of(path)
         if not (0 <= idx < len(self.img_rows)):
             return
-        src, out, ssize, est = self._img_row_texts(path)
+        src, out, ssize, est, src_b, est_b = self._img_row_data(path)
+        self._img_row_nums[path] = (src_b, est_b)
+        st = self._img_state(path)
         self.img_table.render(
             self.img_rows[idx],
-            self._img_state(path),
+            st,
             tab=self.img_tab,
             src=src,
             out=out,
             src_size=ssize,
             est=est,
+            actual=self._actual_text(st),
+        )
+
+    def _img_refresh_totals(self) -> None:
+        """图片队列三个大小列的表头合计（口径同视频队列）。"""
+        src_sum = est_sum = act_sum = 0
+        has_src = has_est = has_act = False
+        for p in self.img_files:
+            s_b, e_b = self._img_row_nums.get(p, (None, None))
+            if s_b:
+                src_sum += int(s_b)
+                has_src = True
+            if e_b:
+                est_sum += int(e_b)
+                has_est = True
+            val = self._img_state(p).extra.get("out_size")
+            if isinstance(val, (int, float)) and val >= 0:
+                act_sum += int(val)
+                has_act = True
+        self.img_table.set_header_totals(
+            src=human_size(src_sum) if has_src else "",
+            est=human_size(est_sum) if has_est else "",
+            actual=human_size(act_sum) if has_act else "",
         )
 
     def _img_refresh_rows(self, paths: list[Path] | None = None) -> None:
         for path in self.img_files if paths is None else paths:
             self._img_paint_row(path)
+        self._img_refresh_totals()
         self._refresh_img()
 
     def _img_rebuild(self) -> None:
         self.img_rows = self.img_table.rebuild(self.img_files)
         for i, path in enumerate(self.img_files):
-            src, out, ssize, est = self._img_row_texts(path)
+            src, out, ssize, est, src_b, est_b = self._img_row_data(path)
+            self._img_row_nums[path] = (src_b, est_b)
+            st = self._img_state(path)
             self.img_table.render(
                 self.img_rows[i],
-                self._img_state(path),
+                st,
                 tab=self.img_tab,
                 src=src,
                 out=out,
                 src_size=ssize,
                 est=est,
+                actual=self._actual_text(st),
             )
             acts = self.img_rows[i].actions
             acts.lock_clicked.connect(self._img_on_lock)
@@ -3068,11 +3114,13 @@ class MainWindow(QMainWindow):
             st.tip = ""
         try:
             self._img_paint_row(key)
+            self._img_refresh_totals()
             self._refresh_img()
         except Exception as exc:  # noqa: BLE001
             self._report_meta_crash(key, exc, img=True)
 
     def _img_refresh_count(self) -> None:
+        self._img_refresh_totals()
         n = len(self.img_files)
         if not n:
             self.img_count.setText("图片队列 · 空")
@@ -3093,6 +3141,7 @@ class MainWindow(QMainWindow):
         self.img_files.clear()
         self.img_states.clear()
         self.img_cache.clear()
+        self._img_row_nums.clear()
         self._img_rebuild()
 
     def _img_on_lock(self, path: object) -> None:
@@ -3108,6 +3157,7 @@ class MainWindow(QMainWindow):
         st.locked = False
         st.status = ""
         st.tip = ""
+        st.extra.pop("out_size", None)      # 重提 = 还没产出，实际大小回到 -
         self._img_paint_row(key)
         self._img_refresh_count()
 
@@ -3124,6 +3174,7 @@ class MainWindow(QMainWindow):
         self.img_files.pop(idx)
         self.img_states.pop(key, None)
         self.img_cache.pop(str(key), None)
+        self._img_row_nums.pop(key, None)
         self._img_rebuild()
 
     def _img_on_reorder(self, src: int, dst: int) -> None:
@@ -3595,18 +3646,21 @@ class MainWindow(QMainWindow):
         except ValueError:
             return -1
 
-    def _row_texts(self, path: Path) -> tuple[str, str, str, str]:
-        """原始格式 / 导出格式 / 原始大小 / 预计导出大小。
+    def _row_data(
+        self, path: Path, s: EncodeSettings | None = None
+    ) -> tuple[str, str, str, str, int | None, int | None]:
+        """原始格式 / 导出格式 / 原始大小 / 预计导出大小 + 原始与预计的字节数。
 
         结论跟着当前页签走：压缩页按缩放算，AI 页按超分倍率算。以前这里恒用
         压缩参数，于是 AI 页上那一列报的是「压到 720p 之后」的体积 —— 和用户
         正在配的超分结果完全无关，看上去就是估算不准。
+        返回的字节数给表头合计用（展示文字是 human_size 过的，没法直接相加）。
         """
         info = self.media_cache.get(str(path))
         if info is None:
-            return "读取中…", "—", "—", "—"
+            return "读取中…", "—", "—", "—", None, None
         if not info.ok:
-            return "—", "—", human_size(info.size), "—"
+            return "—", "—", human_size(info.size), "—", info.size, None
 
         if self._tab == 1:
             ai = self._ai_for(path)
@@ -3618,42 +3672,104 @@ class MainWindow(QMainWindow):
                 else "—"
             )
             # 超分和补帧都关着的时候不会产出任何东西，报个体积反而像在骗人
-            est = (
-                human_size(estimate_ai_bytes(info, ai))
-                if (ai.has_upscale or ai.has_interp)
-                else "—"
-            )
-            return info.spec_text, out, human_size(info.size), est
+            if ai.has_upscale or ai.has_interp:
+                est_b = estimate_ai_bytes(info, ai)
+                est = human_size(est_b)
+            else:
+                est_b, est = None, "—"
+            return info.spec_text, out, human_size(info.size), est, info.size, est_b
 
         if self._tab == 2:
             gs = self._gif_for(path)
             w, h = gif_target(info, gs)
             if not w or not h:
-                return info.spec_text, "—", human_size(info.size), "—"
+                return info.spec_text, "—", human_size(info.size), "—", info.size, None
             fps = gs.fps_value(info)
             out = f"{w}×{h} · {fps:g}fps · GIF"
-            est = human_size(estimate_gif_bytes(info, gs))
-            return info.spec_text, out, human_size(info.size), est
+            est_b = estimate_gif_bytes(info, gs)
+            return (
+                info.spec_text, out, human_size(info.size), human_size(est_b),
+                info.size, est_b,
+            )
 
         settings = self._encode_for(path)
         w, h = compute_target(info, settings)
         out = f"{w}×{h} · {info.fps_text} · {info.duration_text}" if w and h else "—"
-        est = human_size(estimate_output_bytes(info, settings))
-        return info.spec_text, out, human_size(info.size), est
+        est_b = estimate_output_bytes(info, settings)
+        return (
+            info.spec_text, out, human_size(info.size), human_size(est_b),
+            info.size, est_b,
+        )
+
+    def _row_texts(
+        self, path: Path, s: EncodeSettings | None = None
+    ) -> tuple[str, str, str, str]:
+        """原始格式 / 导出格式 / 原始大小 / 预计导出大小（兼容旧调用方）。"""
+        return self._row_data(path, s)[:4]
+
+    @staticmethod
+    def _actual_text(st: RowState) -> str:
+        """「实际导出大小」列：只有真产出过文件才有数，没跑 / 跑一半都是 -。"""
+        val = st.extra.get("out_size")
+        if isinstance(val, (int, float)) and val >= 0:
+            return human_size(int(val))
+        return ACTUAL_PLACEHOLDER
+
+    @staticmethod
+    def _record_output_size(st: RowState, out: object) -> None:
+        """把实际产出的文件大小记到行状态（stat 不到就当没产出）。"""
+        if not out:
+            return
+        try:
+            st.extra["out_size"] = int(Path(str(out)).stat().st_size)
+        except OSError:
+            st.extra.pop("out_size", None)
 
     def _paint_row(self, path: Path) -> None:
         idx = self._row_index(path)
         if not (0 <= idx < len(self.rows)):
             return
-        src, out, ssize, est = self._row_texts(path)
+        src, out, ssize, est, src_b, est_b = self._row_data(path)
+        self._row_nums[path] = (src_b, est_b)
+        st = self._state(path)
         self.table.render(
             self.rows[idx],
-            self._state(path),
+            st,
             tab=self._tab,
             src=src,
             out=out,
             src_size=ssize,
             est=est,
+            actual=self._actual_text(st),
+        )
+
+    def _refresh_totals(self) -> None:
+        """把三列大小各自求和写回表头（原始 / 预计 / 实际）。
+
+        数据来源：原始 / 预计取最近一次 _paint_row 记下的字节数（改参数、
+        读完元信息都会重画），实际取各行产出的文件大小。没有一行有数就
+        不显示合计，表头保持单行。
+        """
+        src_sum = est_sum = 0
+        has_src = has_est = False
+        act_sum = 0
+        has_act = False
+        for p in self.files:
+            s_b, e_b = self._row_nums.get(p, (None, None))
+            if s_b:
+                src_sum += int(s_b)
+                has_src = True
+            if e_b:
+                est_sum += int(e_b)
+                has_est = True
+            val = self._state(p).extra.get("out_size")
+            if isinstance(val, (int, float)) and val >= 0:
+                act_sum += int(val)
+                has_act = True
+        self.table.set_header_totals(
+            src=human_size(src_sum) if has_src else "",
+            est=human_size(est_sum) if has_est else "",
+            actual=human_size(act_sum) if has_act else "",
         )
 
     def _repaint_row(self, path: Path) -> None:
@@ -3661,8 +3777,10 @@ class MainWindow(QMainWindow):
         self._refresh_count()
 
     def _refresh_rows(self, paths: list[Path] | None = None) -> None:
+        """参数一变，全表重算导出格式与预计体积（不重新读媒体信息）。"""
         for path in self.files if paths is None else paths:
             self._paint_row(path)
+        self._refresh_totals()
         self._refresh_scale_preview()
         self._refresh_mode_hint()
         self._refresh_ai()
@@ -3676,15 +3794,18 @@ class MainWindow(QMainWindow):
         """
         self.rows = self.table.rebuild(self.files)
         for i, path in enumerate(self.files):
-            src, out, ssize, est = self._row_texts(path)
+            src, out, ssize, est, src_b, est_b = self._row_data(path)
+            self._row_nums[path] = (src_b, est_b)
+            st = self._state(path)
             self.table.render(
                 self.rows[i],
-                self._state(path),
+                st,
                 tab=self._tab,
                 src=src,
                 out=out,
                 src_size=ssize,
                 est=est,
+                actual=self._actual_text(st),
             )
             acts = self.rows[i].actions
             acts.lock_clicked.connect(self._on_lock)
@@ -3706,6 +3827,7 @@ class MainWindow(QMainWindow):
             st.tip = ""
         try:
             self._paint_row(key)
+            self._refresh_totals()
             self._refresh_scale_preview()
             self._refresh_ai()
             self._refresh_gif()
@@ -3730,13 +3852,14 @@ class MainWindow(QMainWindow):
         if 0 <= idx < len(rows):
             try:
                 rows[idx].items[1].setText("读取失败")
-                for it in rows[idx].items[:5]:
+                for it in rows[idx].items:
                     it.setToolTip(st.tip)
             except Exception:  # noqa: BLE001
                 pass
 
     def _refresh_count(self) -> None:
         self._refresh_mode_hint()
+        self._refresh_totals()
         n = len(self.files)
         self._sync_tray()
         if not n:
@@ -3758,6 +3881,7 @@ class MainWindow(QMainWindow):
         self.files.clear()
         self.states.clear()
         self.media_cache.clear()
+        self._row_nums.clear()
         self._rebuild_list()
         self._refresh_scale_preview()
 
@@ -3777,6 +3901,7 @@ class MainWindow(QMainWindow):
         st.locked = False
         st.status = ""
         st.tip = ""
+        st.extra.pop("out_size", None)      # 重提 = 还没产出，实际大小回到 -
         self._repaint_row(key)
 
     def _on_delete(self, path: object) -> None:
@@ -3790,6 +3915,7 @@ class MainWindow(QMainWindow):
         self.files.pop(idx)
         self.states.pop(key, None)
         self.media_cache.pop(str(key), None)
+        self._row_nums.pop(key, None)
         if idx < self._cursor:
             self._cursor -= 1
         self._rebuild_list()
@@ -3855,6 +3981,7 @@ class MainWindow(QMainWindow):
             st.locked = False
             st.status = ""
             st.tip = ""
+            st.extra.pop("out_size", None)
             self._paint_row(self.files[r])
             n += 1
         self.stats_label.setText(f"已重提 {n} 个" if n else "正在压制的文件不能重提")
@@ -4656,6 +4783,7 @@ class MainWindow(QMainWindow):
             st = self._state(p)
             if st.phase == "done":
                 st.phase, st.status, st.tip = "ready", "", ""
+                st.extra.pop("out_size", None)
         self._video_batch = {
             p: replace(self._gif_for(p), output_dir=str(choice.folder_for(p))) for p in pending
         }
@@ -4816,6 +4944,8 @@ class MainWindow(QMainWindow):
         st.phase = "running"
         st.status = "转 GIF 中 0%" if self._gif_run else "压制中 0%"
         st.tip = ""
+        # 新一轮开始了：上一轮留下的实际大小先清掉，跑完再填新的
+        st.extra.pop("out_size", None)
         self._repaint_row(path)
 
         self.current_label.setText(path.name)
@@ -4836,7 +4966,10 @@ class MainWindow(QMainWindow):
 
         settings = self._video_batch[path]
         if isinstance(settings, GifSettings):
+            # GIF 是两遍：先落调色板，再按调色板映射。两条命令都交给
+            # GifRunner，它负责把两段的进度拼成一条 0-100% 的进度条。
             target = self._named_output(make_gif_output_path(path, settings))
+            st.extra["out_path"] = str(target)
             gout = self._stage_output(path, target, self._on_finished)
             if gout is None:
                 return
@@ -4858,8 +4991,9 @@ class MainWindow(QMainWindow):
             self.gif_runner.start(cmd1, cmd2, info.duration, pal)
             return
 
-        out = make_output_path(path, settings, settings.encoder)
-        out = self._stage_output(path, self._named_output(out), self._on_finished)
+        target_out = self._named_output(make_output_path(path, settings, settings.encoder))
+        st.extra["out_path"] = str(target_out)
+        out = self._stage_output(path, target_out, self._on_finished)
         if out is None:
             return
         res = build_command(
@@ -4918,7 +5052,6 @@ class MainWindow(QMainWindow):
             st = self._state(self.files[self._index])
             st.status = f"{'转 GIF 中' if self._gif_run else '压制中'} {pct}%"
             self._repaint_row(self.files[self._index])
-        self._sync_tray()
 
     def _on_finished(self, ok: bool, msg: str) -> None:
         if self._mode != "encode":
@@ -4938,6 +5071,7 @@ class MainWindow(QMainWindow):
                 st.status = "已转为 GIF" if self._gif_run else "已完成压制"
                 # 压制过程中记下的降级说明（HDR→SDR）在这里接力显示
                 st.tip = "\n".join(i18n.tr(t) for t in (st.extra.pop("note", ""), msg) if t)
+                self._record_output_size(st, st.extra.get("out_path"))
                 self._ok += 1
             else:
                 st.phase = "failed"
@@ -5014,6 +5148,7 @@ class MainWindow(QMainWindow):
             st = self._img_state(p)
             if st.phase == "done" and p.is_file():
                 st.phase, st.status, st.tip = "ready", "", ""
+                st.extra.pop("out_size", None)
         self._update_start_text()
         # 「导出格式 / 预计导出大小」两列跟着页签变（压缩页看格式和长边，
         # 超分页看倍率和模型），必须整表重算，不能只刷新面板说明
@@ -5094,6 +5229,7 @@ class MainWindow(QMainWindow):
         for p in batch:
             st = self._img_state(p)
             st.phase, st.status, st.tip = "ready", "", ""
+            st.extra.pop("out_size", None)
         self._img_settings = {
             p: replace(self._image_for(p), output_dir=str(choice.folder_for(p))) for p in batch
         }
@@ -5131,6 +5267,7 @@ class MainWindow(QMainWindow):
             if st.locked:
                 self._img_index += 1
                 continue
+            st.extra.pop("out_size", None)
 
             info = self.img_cache.get(str(path)) or probe_image(path)
             self.img_cache[str(path)] = info
@@ -5142,8 +5279,8 @@ class MainWindow(QMainWindow):
                 continue
 
             s = self._img_settings[path]
-            default = make_image_output_path(path, s, info, ai=s.has_ai)
-            out_path = self._stage_output(path, self._named_output(default), self._on_img_finished)
+            target = self._named_output(make_image_output_path(path, s, info, ai=s.has_ai))
+            out_path = self._stage_output(path, target, self._on_img_finished)
             if out_path is None:
                 return
             if s.has_ai:
@@ -5177,6 +5314,7 @@ class MainWindow(QMainWindow):
 
             st.phase = "running"
             st.status = "处理中 0%"
+            st.extra["out_path"] = str(target)
             self.current_label.setText(f"正在处理　{path.name}")
             self._img_paint_row(path)
             from app.core.image import target_size
@@ -5211,11 +5349,13 @@ class MainWindow(QMainWindow):
             return
         if ok:
             st.phase, st.status, st.tip = "done", "已完成", msg
+            self._record_output_size(st, st.extra.get("out_path"))
             self._img_ok += 1
         else:
             st.phase, st.status, st.tip = "failed", "失败", msg
             self._img_fail += 1
         self._img_paint_row(path)
+        self._img_refresh_count()
         self._img_index += 1
         # 写入失败或源文件已变更时也逐项让出事件循环，避免递归和过期回调。
         self._next_timer.start(0)
@@ -5352,6 +5492,7 @@ class MainWindow(QMainWindow):
         st.phase = "running"
         st.status = f"{self.TOOL_PROGRESS[self._mode]} 0%"
         st.tip = ""
+        st.extra.pop("out_size", None)
         if idx >= 0:
             self._repaint_row(path)
         self.current_label.setText(path.name)
@@ -5377,6 +5518,7 @@ class MainWindow(QMainWindow):
                 st.phase = "done"
                 st.status = self.TOOL_DONE[self._mode]
                 st.tip = f"输出：{job['output']}"
+                self._record_output_size(st, job.get("output"))
                 self._tool_ok += 1
             else:
                 st.phase = "failed"
@@ -5602,6 +5744,7 @@ class MainWindow(QMainWindow):
         st.phase = "running"
         st.status = "AI 增强 0%"
         st.tip = ""
+        st.extra.pop("out_size", None)
         if idx >= 0:
             self._repaint_row(path)
         self.current_label.setText(path.name)
@@ -5654,6 +5797,7 @@ class MainWindow(QMainWindow):
                 st.phase = "done"
                 st.status = "已增强"
                 st.tip = i18n.tr(f"输出：{plan.output}") + ("\n" + i18n.tr(msg) if msg else "")
+                self._record_output_size(st, plan.output)
                 self._ai_ok += 1
             else:
                 st.phase, st.status, st.tip = "failed", "失败", msg

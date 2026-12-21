@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import (
+    QEvent,
     QItemSelection,
     QItemSelectionModel,
     QMimeData,
@@ -16,9 +17,10 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QDrag, QPainter, QPixmap
+from PySide6.QtGui import QBrush, QColor, QDrag, QFont, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QFrame,
     QGridLayout,
@@ -29,6 +31,8 @@ from PySide6.QtWidgets import (
     QRubberBand,
     QSizePolicy,
     QStackedWidget,
+    QStyle,
+    QStyleOptionHeader,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -551,8 +555,18 @@ class OptionPanel(QFrame):
             self.setFixedHeight(h)
 
 
-QUEUE_COLUMNS = ("文件名", "原始格式", "导出格式", "原始大小", "预计导出大小", "操作")
-COL_NAME, COL_SRC, COL_OUT, COL_SIZE, COL_EST, COL_OPS = range(6)
+QUEUE_COLUMNS = (
+    "文件名",
+    "原始格式",
+    "导出格式",
+    "原始大小",
+    "预计导出大小",
+    "实际导出大小",
+    "操作",
+)
+COL_NAME, COL_SRC, COL_OUT, COL_SIZE, COL_EST, COL_ACTUAL, COL_OPS = range(7)
+# 「实际导出大小」没跑完 / 没产出时显示的占位符
+ACTUAL_PLACEHOLDER = "-"
 
 
 class RowActions(QWidget):
@@ -588,6 +602,8 @@ class RowActions(QWidget):
         self._text = "就绪"
         self._selected = False
         self._hover = False
+        self._color = ""
+        self._tip = ""
 
         self.dot = QLabel(self)
         self.dot.setFixedSize(self.DOT, self.DOT)
@@ -608,6 +624,10 @@ class RowActions(QWidget):
         self.btn_del = self._mini("删除")
         self.btn_del.setToolTip("从队列中移除")
         self.btn_del.clicked.connect(lambda: self.delete_clicked.emit(self.path))
+
+        # 这一格里的文字和按钮都要把滚轮让给队列（见 eventFilter）
+        for child in (self.dot, self.status, self.btn_lock, self.btn_retry, self.btn_del):
+            child.installEventFilter(self)
 
     @classmethod
     def buttons_width(cls) -> int:
@@ -672,6 +692,37 @@ class RowActions(QWidget):
         self.hover_changed.emit(self.path, False)
         super().leaveEvent(event)
 
+    def _wheel_to_table(self, event) -> bool:
+        """把滚轮交给所在 QueueTable 的滚动条；找不到表格返回 False。"""
+        w = self.parentWidget()
+        while w is not None and not hasattr(w, "route_wheel"):
+            w = w.parentWidget()
+        if w is not None and w.route_wheel(event):
+            return True
+        return False
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        """操作列盖在视口上，是最容易「挡住」滚轮的那一格。
+
+        这格里的状态文字不滚、三个按钮也不滚，事件冒到这一层；以前这里直接
+        交给默认实现（忽略），指望它继续冒泡到表格的滚动条 —— 压缩跑起来后
+        光标停在操作列上滚轮就不动了，正是断在这一步。现在显式找到所在表格，
+        把滚轮交给它的滚动条，光标停在哪一列都能照常上下翻。
+        """
+        if not self._wheel_to_table(event):
+            event.ignore()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """操作列里的状态文字、指示点和三个按钮都把滚轮让给队列。
+
+        它们本不处理滚轮，可事件并不会自己「冒泡」回表格 —— 光标压在状态
+        文字或「锁定 / 重提 / 删除」按钮上时，滚轮就停在了这一层，队列纹丝
+        不动。压缩过程中状态文字还在不停刷新，更容易撞上。这里统一截下来。
+        """
+        if event.type() == QEvent.Wheel and self._wheel_to_table(event):
+            return True
+        return super().eventFilter(obj, event)
+
     def set_selected(self, on: bool) -> None:
         """记下选中态。
 
@@ -694,13 +745,23 @@ class RowActions(QWidget):
 
     # ------------------------------------------------------------------
     def apply(self, st: RowState) -> None:
+        """把状态刷到这一格上。进度每跳一次都会调到这里，相同的东西别再
+        反复 setStyleSheet / setToolTip（那会触发整棵子控件重新 polish）。"""
         color = st.dot_color
-        self.dot.setStyleSheet(f"background:{color}; border-radius:4px;")
+        if color != self._color:
+            self._color = color
+            self.dot.setStyleSheet(f"background:{color}; border-radius:4px;")
+            self.status.setStyleSheet(f"font-size: 11px; color: {color};")
         self._text = st.status_text
-        self.status.setStyleSheet(f"font-size: 11px; color: {color};")
-        self.status.setToolTip(st.tip or st.status_text)
-        self.btn_lock.setChecked(st.locked)
-        self.btn_lock.setText("已锁" if st.locked else "锁定")
+        tip = st.tip or st.status_text
+        if tip != self._tip:
+            self._tip = tip
+            self.status.setToolTip(tip)
+        if self.btn_lock.isChecked() != st.locked:
+            self.btn_lock.setChecked(st.locked)
+        want = "已锁" if st.locked else "锁定"
+        if self.btn_lock.text() != i18n.tr(want):
+            self.btn_lock.setText(want)
         self._place()
 
     def status_text(self) -> str:
@@ -725,17 +786,87 @@ class QueueHeader(QHeaderView):
 
     样式表把 section 的 border 全关了（否则每格四周都会描边），所以分割线
     只能自己画：只画「列与列之间」，最右一列的右边不画，避免多出一条边框。
+
+    「原始大小 / 预计导出大小 / 实际导出大小」三列还要在列名下面多显示一行
+    本列合计值（两行表头）。合计不能拼进同一行文字里——列宽只有百来像素，
+    拼进去的结果是「预计导出大小 · 共 123.4 MB」被中间省略，列名和合计一起
+    看不清。这里给这三列自绘两行，其余列照旧交给样式表画。
     """
+
+    # 两行表头时的行高：列名一行 + 合计一行 + 上下留白
+    TWO_LINE_H = 42
+    ONE_LINE_H = 30
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(Qt.Horizontal, parent)
+        # {列号: 合计文字（已翻译）}，空 = 该列仍是普通单行表头
+        self._totals: dict[int, str] = {}
+
+    def set_totals(self, totals: dict[int, str]) -> None:
+        """写入各列合计文字；全空则恢复单行表头。"""
+        totals = {c: t for c, t in totals.items() if t}
+        if totals == self._totals:
+            return
+        self._totals = totals
+        self.setFixedHeight(self.TWO_LINE_H if totals else self.ONE_LINE_H)
+        self.viewport().update()
+
+    def totals(self) -> dict[int, str]:
+        return dict(self._totals)
 
     def paintSection(self, painter, rect, logicalIndex) -> None:  # noqa: N802
-        super().paintSection(painter, rect, logicalIndex)
+        if logicalIndex in self._totals:
+            self._paint_two_line(painter, rect, logicalIndex)
+        else:
+            super().paintSection(painter, rect, logicalIndex)
         if logicalIndex >= self.count() - 1:
             return
         painter.save()
         painter.fillRect(rect.right(), rect.top(), 1, rect.height(), QColor(style.BORDER_STRONG))
+        painter.restore()
+
+    def _paint_two_line(self, painter, rect, logical_index: int) -> None:
+        """样式表只画底（背景 / 下边框），文字分两行自己画。"""
+        opt = QStyleOptionHeader()
+        self.initStyleOption(opt)
+        opt.rect = rect
+        opt.section = logical_index
+        opt.text = ""
+        painter.save()
+        self.style().drawControl(QStyle.CE_Header, opt, painter, self)
+        painter.restore()
+
+        item = self.model().headerData(logical_index, Qt.Horizontal, Qt.DisplayRole)
+        label = str(item or "")
+        font = self.font()
+        painter.save()
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        pad = 10          # 和样式表 QHeaderView::section 的 padding 对齐
+        avail = max(0, rect.width() - pad * 2)
+        x = rect.left() + pad
+        line_h = fm.height()
+        y = rect.top() + max(4, (rect.height() - 1 - line_h * 2) // 2)
+        painter.setPen(QColor(style.MUTED))
+        painter.drawText(
+            QRect(x, y, avail, line_h),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            fm.elidedText(label, Qt.ElideRight, avail),
+        )
+        # 合计行字号小半号、颜色提亮一档，和列名分出主次
+        sub = QFont(font)
+        if sub.pixelSize() > 0:
+            sub.setPixelSize(max(9, sub.pixelSize() - 1))
+        elif sub.pointSizeF() > 0:
+            sub.setPointSizeF(max(6.5, sub.pointSizeF() - 0.5))
+        painter.setFont(sub)
+        sfm = painter.fontMetrics()
+        painter.setPen(QColor(style.TEXT))
+        painter.drawText(
+            QRect(x, y + line_h, avail, sfm.height()),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            sfm.elidedText(self._totals[logical_index], Qt.ElideRight, avail),
+        )
         painter.restore()
 
 
@@ -746,7 +877,8 @@ class QueueTable(QTableWidget):
     算好后 setText，避免把业务规则塞进控件。
 
     视频和图片共用一个实现：列数和列语义完全一样（文件名 / 原始格式 /
-    导出格式 / 原始大小 / 预计导出大小 / 操作），差别只有空态提示那句话。
+    导出格式 / 原始大小 / 预计导出大小 / 实际导出大小 / 操作），差别只有
+    空态提示那句话。
     """
 
     reordered = Signal(int, int)
@@ -769,6 +901,10 @@ class QueueTable(QTableWidget):
         self.horizontalHeaderItem(COL_EST).setToolTip(
             "按编码器 / CRF / 码率与分辨率估算，\n"
             "实际成片通常有 ±25% 浮动，码率模式最准。"
+        )
+        self.horizontalHeaderItem(COL_ACTUAL).setToolTip(
+            "每一项处理完成后实际写出的文件大小；\n"
+            "尚未开始或正在处理时显示 -。"
         )
 
         vh = self.verticalHeader()
@@ -801,9 +937,10 @@ class QueueTable(QTableWidget):
 
         hh = QueueHeader(self)
         self.setHorizontalHeader(hh)
+        self._hh = hh
         hh.setHighlightSections(False)
         hh.setSectionsMovable(False)
-        hh.setFixedHeight(30)
+        hh.setFixedHeight(QueueHeader.ONE_LINE_H)
         # 列宽策略＝资源管理器：
         #   每列都是固定宽度，拖分割线只改「这根线左边那一列」，它右边的列
         #   整体平移。关键是不能给任何一列设 Stretch —— 那样 Qt 会拿那一列
@@ -814,11 +951,12 @@ class QueueTable(QTableWidget):
         for col in range(len(QUEUE_COLUMNS)):
             hh.setSectionResizeMode(col, QHeaderView.Interactive)
         for col, width in (
-            (COL_NAME, 222),
-            (COL_SRC, 200),
-            (COL_OUT, 200),
-            (COL_SIZE, 84),
-            (COL_EST, 96),
+            (COL_NAME, 182),
+            (COL_SRC, 183),
+            (COL_OUT, 183),
+            (COL_SIZE, 92),
+            (COL_EST, 100),
+            (COL_ACTUAL, 100),
             (COL_OPS, self.OPS_BASE),
         ):
             self.setColumnWidth(col, width)
@@ -855,7 +993,7 @@ class QueueTable(QTableWidget):
 
     # 各列的伸缩底线：拖到这里就顶住，不许再窄
     MIN_NAME = 150
-    MIN_W = {COL_SRC: 140, COL_OUT: 140, COL_SIZE: 84, COL_EST: 96}
+    MIN_W = {COL_SRC: 140, COL_OUT: 140, COL_SIZE: 84, COL_EST: 96, COL_ACTUAL: 96}
     # 操作列：BASE=正常宽度，MIN=指示灯 + 三个按钮都放得下的极限（随按钮尺寸算）
     OPS_BASE = 240
     OPS_MIN = RowActions.min_column_width()
@@ -947,7 +1085,8 @@ class QueueTable(QTableWidget):
 
     def _shrink(self, need: int) -> None:
         """变窄：按优先级从有余量的列里扣，扣不满就大家一起顶在下限。"""
-        for col in (COL_NAME, COL_OPS, COL_SRC, COL_OUT, COL_EST, COL_SIZE):
+        # 先扣文字列，操作列留到最后：状态文字「压制中 42%」比格式串更怕被挤没
+        for col in (COL_NAME, COL_SRC, COL_OUT, COL_EST, COL_ACTUAL, COL_SIZE, COL_OPS):
             if need <= 0:
                 return
             spare = self.columnWidth(col) - self._min_of(col)
@@ -1005,31 +1144,89 @@ class QueueTable(QTableWidget):
         return cells
 
     def render(self, cells: RowCells, st: RowState, *, src: str, out: str,
-               src_size: str, est: str, tab: int = 0) -> None:
+               src_size: str, est: str, actual: str = ACTUAL_PLACEHOLDER,
+               tab: int = 0) -> None:
+        """把一行的文字与配色刷到单元格上。
+
+        进度每跳一次都会调到这里，所以每一项都先比对再写：setText /
+        setForeground / setToolTip 即使文字没变也会发一次 dataChanged，
+        整行重绘顺带把正在拖的滚动条、悬停高亮一起搅得发涩。只改有变化的格子，
+        运行中滚轮翻队列才跟手。
+        """
         items = cells.items
         dim = st.locked
 
-        items[COL_SRC].setText(src)
-        items[COL_OUT].setText(out)
-        items[COL_SIZE].setText(src_size)
-        items[COL_EST].setText(est)
+        for col, text in (
+            (COL_SRC, src),
+            (COL_OUT, out),
+            (COL_SIZE, src_size),
+            (COL_EST, est),
+            (COL_ACTUAL, actual),
+        ):
+            it = items[col]
+            if it.text() != i18n.tr(text):
+                it.setText(text)
 
         custom = tab in st.overrides
-        color = style.BLUE_LIGHT if custom else style.TEXT
-        items[COL_NAME].setForeground(QBrush(QColor(style.DIM if dim else color)))
-        for col in (COL_SRC, COL_OUT):
-            items[col].setForeground(QBrush(QColor(style.DIM if dim else style.MUTED)))
-        items[COL_SIZE].setForeground(QBrush(QColor(style.DIM if dim else style.MUTED)))
-        items[COL_EST].setForeground(QBrush(QColor(style.DIM if dim else style.TEXT)))
+        name_color = style.DIM if dim else (style.BLUE_LIGHT if custom else style.TEXT)
+        colors = {
+            COL_NAME: name_color,
+            COL_SRC: style.DIM if dim else style.MUTED,
+            COL_OUT: style.DIM if dim else style.MUTED,
+            COL_SIZE: style.DIM if dim else style.MUTED,
+            COL_EST: style.DIM if dim else style.TEXT,
+            COL_ACTUAL: style.DIM if dim else style.TEXT,
+        }
+        for col, color in colors.items():
+            it = items[col]
+            if it.foreground().color().name().lower() != color.lower():
+                it.setForeground(QBrush(QColor(color)))
 
         tip = items[COL_NAME].data(Qt.UserRole) or ""
-        if custom:
-            tip += "\n" + i18n.tr("已单独设置参数")
         if st.tip:
-            tip += "\n" + i18n.tr(st.tip)
+            tip = tip + "\n" + st.tip if tip else st.tip
+        if custom:
+            tip += ("\n" if tip else "") + i18n.tr("已单独设置参数")
+        tip_t = i18n.tr(tip)
         for col in range(COL_OPS):
-            items[col].setToolTip(tip)
+            it = items[col]
+            if it.toolTip() != tip_t:
+                it.setToolTip(tip)
         cells.actions.apply(st)
+
+    def set_header_totals(
+        self, *, src: str = "", est: str = "", actual: str = ""
+    ) -> None:
+        """三个大小列在列名下面显示本列合计；空串 = 该列不显示合计。"""
+        labels = {
+            COL_SIZE: f"共 {src}" if src else "",
+            COL_EST: f"共 {est}" if est else "",
+            COL_ACTUAL: f"共 {actual}" if actual else "",
+        }
+        self._hh.set_totals({c: i18n.tr(t) for c, t in labels.items() if t})
+
+    # ------------------------------------------------------------------ 滚轮
+    def route_wheel(self, event) -> bool:
+        """把滚轮事件直接交给竖向滚动条（返回是否已处理）。
+
+        不依赖事件冒泡：光标停在操作列的按钮 / 状态文字上、或系统把滚轮
+        先派给某个行内控件时，事件会在半路被吞掉，队列就「滚不动」了。
+        这里统一换算成滚动条自己的滚轮处理，光标停在哪一格表现都一样。
+        """
+        bar = self.verticalScrollBar()
+        if bar is None:
+            return False
+        if bar.maximum() <= bar.minimum():
+            # 没有可滚的内容：仍算处理掉，别让事件继续冒泡被别处拿去滚页面
+            event.accept()
+            return True
+        QApplication.sendEvent(bar, event)
+        event.accept()
+        return True
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self.route_wheel(event):
+            super().wheelEvent(event)
 
     # ------------------------------------------------------------------ 选择
     def selected_rows(self) -> list[int]:

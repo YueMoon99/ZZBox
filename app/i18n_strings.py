@@ -107,6 +107,11 @@ STRINGS: dict[str, str] = {
     "导出格式": "Output",
     "原始大小": "Size",
     "预计导出大小": "Est. output",
+    "实际导出大小": "Actual size",
+    "共 {}": "Total {}",
+    "每一项处理完成后实际写出的文件大小；\n尚未开始或正在处理时显示 -。":
+        "Size of the file actually written after each item finishes;\n"
+        "Shown as - before or during processing.",
     "操作": "Actions",
     "按编码器 / CRF / 码率与分辨率估算，\n"
     "仅供参考；实际体积取决于画面内容与编码器":

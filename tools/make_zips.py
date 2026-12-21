@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 SRC_DIR = f"ZZBox v{VERSION}"
 SRC = ROOT.parent / f"zz box {VERSION}"
 REQUIRED = (
