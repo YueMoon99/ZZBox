@@ -5,8 +5,9 @@
   1. 视频 / 图片队列都是 7 列，「实际导出大小」排在「预计导出大小」之后、
      「操作」之前
   2. 没跑过 / 正在跑的项显示 -；跑完一遍真实压制后填真实产出文件大小
-  3. 「原始大小 / 预计导出大小 / 实际导出大小」三列表头带本列合计，且随
-     行状态实时重算（完成、重提、删除都会变）
+  3. 「原始大小 / 预计导出大小 / 实际导出大小」三列表头带本列合计（同行
+     排在列名右侧、竖线隔开，表头高度不变），且随行状态实时重算（完成、
+     重提、删除都会变）；列宽有下限保证竖线和完整合计不被挤掉
   4. 重提 / 新一次任务开始，实际大小回到 -
   5. 运行中（队列冻结、进度不停刷新）滚轮仍能上下翻：事件落到表格、
      操作列单元格、操作列里的按钮上都一样；冻结期间点击不改选中、
@@ -33,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QFont, QKeyEvent, QMouseEvent, QWheelEvent  # noqa: E402
+from PySide6.QtGui import QFont, QFontDatabase, QKeyEvent, QMouseEvent, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from app import i18n  # noqa: E402
@@ -111,6 +112,13 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     i18n.install()
     app.setStyle("Fusion")
+    # offscreen 平台默认没有字体库（families 为空），所有字符都按方块宽度量，
+    # 比真机上的微软雅黑宽近一倍，按字宽算的表头列宽就测不准。把系统字体
+    # 挂进字体库，量出来的宽度才和真机一致。
+    if "Microsoft YaHei UI" not in QFontDatabase.families():
+        for fp in (Path("C:/Windows/Fonts/msyh.ttc"), Path("C:/Windows/Fonts/msyhbd.ttc")):
+            if fp.is_file():
+                QFontDatabase.addApplicationFont(str(fp))
     app.setFont(QFont(pick_font().strip('"'), 9))
     app.setStyleSheet(build_qss())
     w = MainWindow()
@@ -152,7 +160,25 @@ def main() -> int:
         str(totals.get(COL_EST)),
     )
     check("还没有实际大小时该列不显示合计", COL_ACTUAL not in totals, str(totals))
-    check("带合计时表头变两行高", hdr.height() == hdr.TWO_LINE_H, str(hdr.height()))
+    check(
+        "合计与列名同行：表头保持单行高 30px",
+        hdr.height() == hdr.ONE_LINE_H == 30 and t.viewport().y() >= hdr.height(),
+        f"hdr={hdr.height()} viewport.y={t.viewport().y()}",
+    )
+    fit = {c: (t.columnWidth(c), hdr.section_width(c)) for c in (COL_SIZE, COL_EST, COL_ACTUAL)}
+    check(
+        "1120 宽下三列都完整放得下「列名 丨 共 X」",
+        all(w >= need for w, need in fit.values()) and t._total() == t.viewport().width(),
+        str(fit),
+    )
+    check(
+        "有合计的列都能算出「列名 丨 合计」宽度与下限",
+        all(
+            hdr.section_width(c) >= hdr.min_section_width(c) > 0
+            for c in hdr.totals()
+        ),
+        str(hdr.totals().keys()),
+    )
 
     # 运行中一行：显示仍是 -
     st0 = w._state(files[0])
@@ -223,6 +249,12 @@ def main() -> int:
         hdr.totals().get(COL_ACTUAL) == f"Total {human_size(2_000_000)}",
         str(hdr.totals().get(COL_ACTUAL)),
     )
+    fit_en = {c: (t.columnWidth(c), hdr.section_width(c)) for c in (COL_SIZE, COL_EST, COL_ACTUAL)}
+    check(
+        "英文态三列仍完整放得下「列名 丨 Total …」（仍单行 30px）",
+        all(w >= need for w, need in fit_en.values()) and hdr.height() == hdr.ONE_LINE_H,
+        str(fit_en),
+    )
     i18n.LANG = i18n.ZH
     i18n.retranslate_all()
     pump(app, 0.05)
@@ -230,6 +262,31 @@ def main() -> int:
         "切回中文合计恢复「共 …」",
         hdr.totals().get(COL_ACTUAL) == f"共 {human_size(2_000_000)}",
         str(hdr.totals().get(COL_ACTUAL)),
+    )
+
+    print("== 表头最小宽度：窄窗口下合计不被挤掉 ==")
+    w.resize(1020, 760)
+    pump(app, 0.15)
+    check(
+        "1020 最小窗口下三列仍满足合计下限（竖线和合计完整）",
+        all(
+            t.columnWidth(c) >= hdr.min_section_width(c)
+            for c in (COL_SIZE, COL_EST, COL_ACTUAL)
+        ),
+        str({c: (t.columnWidth(c), hdr.min_section_width(c)) for c in (COL_SIZE, COL_EST, COL_ACTUAL)}),
+    )
+    check(
+        "1020 下无横向溢出且操作列不低于 OPS_MIN",
+        t._total() == t.viewport().width() and t.columnWidth(COL_OPS) >= t.OPS_MIN,
+        f"sum={t._total()} vw={t.viewport().width()} ops={t.columnWidth(COL_OPS)}",
+    )
+    w.resize(1120, 760)
+    pump(app, 0.15)
+    fit_back = {c: (t.columnWidth(c), hdr.section_width(c)) for c in (COL_SIZE, COL_EST, COL_ACTUAL)}
+    check(
+        "窗口拉回 1120 后三列恢复完整显示「列名 丨 共 X」",
+        all(w >= need for w, need in fit_back.values()) and t._total() == t.viewport().width(),
+        str(fit_back),
     )
 
     print("== 图片队列：同一套列与合计 ==")

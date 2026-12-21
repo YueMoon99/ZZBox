@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QBrush, QColor, QDrag, QFont, QPainter, QPixmap
+from PySide6.QtGui import QBrush, QColor, QDrag, QFont, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -798,36 +798,95 @@ class QueueHeader(QHeaderView):
     样式表把 section 的 border 全关了（否则每格四周都会描边），所以分割线
     只能自己画：只画「列与列之间」，最右一列的右边不画，避免多出一条边框。
 
-    「原始大小 / 预计导出大小 / 实际导出大小」三列还要在列名下面多显示一行
-    本列合计值（两行表头）。合计不能拼进同一行文字里——列宽只有百来像素，
-    拼进去的结果是「预计导出大小 · 共 123.4 MB」被中间省略，列名和合计一起
-    看不清。这里给这三列自绘两行，其余列照旧交给样式表画。
+    「原始大小 / 预计导出大小 / 实际导出大小」三列的合计跟列名画在同一行，
+    排成「列名 丨 共 12.3 GB」：不再单起第二行，表头高度始终是 30px，不会
+    压到下面的队列；列宽按字体量出来撑足（见 section_width / min_section_width），
+    列名太长时只省略列名，竖线和合计一定完整可见。
     """
 
-    # 两行表头时的行高：列名一行 + 合计一行 + 上下留白
-    TWO_LINE_H = 42
+    # 单行表头高度
     ONE_LINE_H = 30
+    # 合计排版：左右留白、竖线两侧间距、竖线宽、列名被压缩时最少保留的宽度
+    PAD = 10
+    SEP_GAP = 4
+    SEP_W = 1
+    LABEL_MIN = 30
+    # 表头字号与样式表 QHeaderView::section 的 font-size: 11px 对齐
+    FONT_PX = 11
+    # 合计按常见最长形式预留宽度，数字位数变化时列宽不跟着抖
+    TOTAL_RESERVE = "999.9 GB"
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(Qt.Horizontal, parent)
-        # {列号: 合计文字（已翻译）}，空 = 该列仍是普通单行表头
+        # {列号: 合计文字（已翻译）}，空 = 该列没有合计
         self._totals: dict[int, str] = {}
 
-    def set_totals(self, totals: dict[int, str]) -> None:
-        """写入各列合计文字；全空则恢复单行表头。"""
+    def set_totals(self, totals: dict[int, str]) -> bool:
+        """写入各列合计文字（与列名同行显示）；返回合计内容是否有变化。"""
         totals = {c: t for c, t in totals.items() if t}
         if totals == self._totals:
-            return
+            return False
         self._totals = totals
-        self.setFixedHeight(self.TWO_LINE_H if totals else self.ONE_LINE_H)
         self.viewport().update()
+        return True
 
     def totals(self) -> dict[int, str]:
         return dict(self._totals)
 
+    # ------------------------------------------------------------------ 宽度
+    def _font(self) -> QFont:
+        f = QFont(self.font())
+        f.setPixelSize(self.FONT_PX)
+        return f
+
+    def _label(self, col: int) -> str:
+        item = self.model().headerData(col, Qt.Horizontal, Qt.DisplayRole)
+        return str(item or "")
+
+    def _reserve_total(self) -> str:
+        return i18n.tr("共 {}").format(self.TOTAL_RESERVE)
+
+    def _total_lane(self) -> int:
+        """竖线右侧（竖线间距 + 合计）的固定宽度：按预留值算，不随当前数字变。"""
+        fm = QFontMetrics(self._font())
+        return (
+            self.SEP_GAP * 2
+            + self.SEP_W
+            + max(fm.horizontalAdvance(self._reserve_total()),
+                  max((fm.horizontalAdvance(t) for t in self._totals.values()), default=0))
+        )
+
+    def section_width(self, col: int) -> int:
+        """「列名 丨 合计」完整放下需要的列宽；没有合计的列返回 0。"""
+        if col not in self._totals:
+            return 0
+        fm = QFontMetrics(self._font())
+        return (
+            self.PAD * 2
+            + fm.horizontalAdvance(self._label(col))
+            + self._total_lane()
+            + 1
+        )
+
+    def min_section_width(self, col: int) -> int:
+        """列宽下限：竖线和当前合计必须完整显示，列名最多省略到 LABEL_MIN。"""
+        if col not in self._totals:
+            return 0
+        fm = QFontMetrics(self._font())
+        total_w = fm.horizontalAdvance(self._totals[col])
+        return (
+            self.PAD * 2
+            + self.LABEL_MIN
+            + self.SEP_GAP * 2
+            + self.SEP_W
+            + total_w
+            + 1
+        )
+
+    # ------------------------------------------------------------------ 绘制
     def paintSection(self, painter, rect, logicalIndex) -> None:  # noqa: N802
         if logicalIndex in self._totals:
-            self._paint_two_line(painter, rect, logicalIndex)
+            self._paint_inline_total(painter, rect, logicalIndex)
         else:
             super().paintSection(painter, rect, logicalIndex)
         if logicalIndex >= self.count() - 1:
@@ -836,47 +895,55 @@ class QueueHeader(QHeaderView):
         painter.fillRect(rect.right(), rect.top(), 1, rect.height(), QColor(style.BORDER_STRONG))
         painter.restore()
 
-    def _paint_two_line(self, painter, rect, logical_index: int) -> None:
-        """样式表只画底（背景 / 下边框），文字分两行自己画。"""
+    def _paint_inline_total(self, painter, rect, col: int) -> None:
+        """样式表只画底（背景 / 下边框），列名、竖线、合计自己画在同一行。"""
         opt = QStyleOptionHeader()
         self.initStyleOption(opt)
         opt.rect = rect
-        opt.section = logical_index
+        opt.section = col
         opt.text = ""
         painter.save()
         self.style().drawControl(QStyle.CE_Header, opt, painter, self)
         painter.restore()
 
-        item = self.model().headerData(logical_index, Qt.Horizontal, Qt.DisplayRole)
-        label = str(item or "")
-        font = self.font()
+        label = self._label(col)
+        total = self._totals[col]
         painter.save()
+        font = self._font()
         painter.setFont(font)
         fm = painter.fontMetrics()
-        pad = 10          # 和样式表 QHeaderView::section 的 padding 对齐
-        avail = max(0, rect.width() - pad * 2)
-        x = rect.left() + pad
-        line_h = fm.height()
-        y = rect.top() + max(4, (rect.height() - 1 - line_h * 2) // 2)
-        painter.setPen(QColor(style.MUTED))
-        painter.drawText(
-            QRect(x, y, avail, line_h),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            fm.elidedText(label, Qt.ElideRight, avail),
+        x = rect.left() + self.PAD
+        avail = max(0, rect.width() - self.PAD * 2)
+        total_w = fm.horizontalAdvance(total)
+        tail_w = self.SEP_GAP * 2 + self.SEP_W + total_w
+        label_room = max(0, avail - tail_w)
+        if label_room > 0:
+            text = label
+            if fm.horizontalAdvance(label) > label_room:
+                text = fm.elidedText(label, Qt.ElideRight, label_room)
+            lw = fm.horizontalAdvance(text)
+            if lw > 0:
+                painter.setPen(QColor(style.MUTED))
+                painter.drawText(
+                    QRect(x, rect.top(), lw + 1, rect.height() - 1),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    text,
+                )
+            sep_x = x + lw + self.SEP_GAP
+        else:
+            sep_x = x
+        # 竖线：比列名略暗一点，刚好把列名和合计分开
+        bar_h = max(9, fm.height() - 3)
+        painter.fillRect(
+            QRect(int(sep_x), int(rect.center().y() - bar_h / 2), self.SEP_W, bar_h),
+            QColor(style.DIM),
         )
-        # 合计行字号小半号、颜色提亮一档，和列名分出主次
-        sub = QFont(font)
-        if sub.pixelSize() > 0:
-            sub.setPixelSize(max(9, sub.pixelSize() - 1))
-        elif sub.pointSizeF() > 0:
-            sub.setPointSizeF(max(6.5, sub.pointSizeF() - 0.5))
-        painter.setFont(sub)
-        sfm = painter.fontMetrics()
         painter.setPen(QColor(style.TEXT))
+        tx = sep_x + self.SEP_W + self.SEP_GAP
         painter.drawText(
-            QRect(x, y + line_h, avail, sfm.height()),
+            QRect(int(tx), rect.top(), total_w + 2, rect.height() - 1),
             Qt.AlignLeft | Qt.AlignVCenter,
-            sfm.elidedText(self._totals[logical_index], Qt.ElideRight, avail),
+            total,
         )
         painter.restore()
 
@@ -1012,6 +1079,9 @@ class QueueTable(QTableWidget):
     # 操作列：BASE=正常宽度，MIN=指示灯 + 三个按钮都放得下的极限（随按钮尺寸算）
     OPS_BASE = 240
     OPS_MIN = RowActions.min_column_width()
+    # 操作列的「舒适宽度」：状态文字（如「压制中 42%」）还能完整显示；
+    # 合计把尺寸列撑宽时先让到这儿，实在不够才继续让到 OPS_MIN
+    OPS_COMFORT = 198
 
     # 上一轮的视口宽度，用来算窗口自身变宽变窄了多少
     _vw = 0
@@ -1021,10 +1091,15 @@ class QueueTable(QTableWidget):
     # ------------------------------------------------------------------ 列宽
     def _min_of(self, col: int) -> int:
         if col == COL_NAME:
-            return self.MIN_NAME
-        if col == COL_OPS:
-            return self.OPS_MIN
-        return self.MIN_W[col]
+            base = self.MIN_NAME
+        elif col == COL_OPS:
+            base = self.OPS_MIN
+        else:
+            base = self.MIN_W[col]
+        if col in (COL_SIZE, COL_EST, COL_ACTUAL):
+            # 表头带合计时列宽不能压到合计看不全（列名可以省略，合计不行）
+            base = max(base, self._hh.min_section_width(col))
+        return base
 
     def _total(self) -> int:
         return sum(self.columnWidth(i) for i in range(len(QUEUE_COLUMNS)))
@@ -1087,6 +1162,8 @@ class QueueTable(QTableWidget):
             self._grow(delta)
         else:
             self._shrink(-delta)
+        # 窗口变宽后把多出来的余量优先补回「列名 丨 合计」的完整显示
+        self._reflow_totals()
 
     def _grow(self, extra: int) -> None:
         """变宽：先把被拖瘦的操作列补回常宽，剩下的全给文件名列。"""
@@ -1109,6 +1186,61 @@ class QueueTable(QTableWidget):
             if take:
                 self._set_width(col, self.columnWidth(col) - take)
                 need -= take
+
+    def _take_width(self, col: int, target: int, *, ops_below_comfort: bool) -> None:
+        """把 col 加宽到 target：先从操作列（留到舒适宽度）、文件名、格式列的
+        余量里让；ops_below_comfort 时最后还能再向操作列的 OPS_MIN 借。"""
+        need = target - self.columnWidth(col)
+        if need <= 0:
+            return
+        for donor in (COL_OPS, COL_NAME, COL_SRC, COL_OUT):
+            if need <= 0:
+                break
+            floor = self._min_of(donor)
+            if donor == COL_OPS:
+                # 第一轮先保住操作列的舒适宽度（状态文字能看全）；
+                # 只有 ops_below_comfort 时末尾才允许继续让到 OPS_MIN
+                floor = max(floor, self.OPS_COMFORT)
+            spare = self.columnWidth(donor) - floor
+            take = min(need, max(0, spare))
+            if take <= 0:
+                continue
+            self._set_width(donor, self.columnWidth(donor) - take)
+            self._set_width(col, self.columnWidth(col) + take)
+            need -= take
+        if need > 0 and ops_below_comfort:
+            # 其余列都顶到下限了：操作列还可以从舒适宽度让到 OPS_MIN
+            floor = self._min_of(COL_OPS)
+            spare = self.columnWidth(COL_OPS) - floor
+            take = min(need, max(0, spare))
+            if take > 0:
+                self._set_width(COL_OPS, self.columnWidth(COL_OPS) - take)
+                self._set_width(col, self.columnWidth(col) + take)
+
+    def _reflow_totals(self) -> None:
+        """表头出现 / 变化后，把三个尺寸列撑到「列名 丨 合计」完整放得下。
+
+        分两步：先保住每列的合计下限（竖线 + 完整合计），再从余量里按像素
+        轮流把列名补全（雨露均沾，免得只撑满第一列、后两列还停在省略号）。
+        余量来自操作列（先让到 OPS_COMFORT）、文件名、格式列的伸缩空间。
+        """
+        cols = (COL_SIZE, COL_EST, COL_ACTUAL)
+        wants = {c: self._hh.section_width(c) for c in cols}
+        if not any(wants.values()):
+            return
+        for c in cols:
+            if wants[c] > 0:
+                self._take_width(c, min(wants[c], self._min_of(c)), ops_below_comfort=True)
+        while True:
+            grew = False
+            for c in cols:
+                if wants[c] > 0 and self.columnWidth(c) < wants[c]:
+                    before = self.columnWidth(c)
+                    self._take_width(c, before + 1, ops_below_comfort=False)
+                    if self.columnWidth(c) > before:
+                        grew = True
+            if not grew:
+                break
 
     # ------------------------------------------------------------------
     def rebuild(self, paths: list[Path]) -> list[RowCells]:
@@ -1214,13 +1346,14 @@ class QueueTable(QTableWidget):
     def set_header_totals(
         self, *, src: str = "", est: str = "", actual: str = ""
     ) -> None:
-        """三个大小列在列名下面显示本列合计；空串 = 该列不显示合计。"""
+        """三个大小列在列名右侧显示本列合计（竖线隔开、同一行）；空串 = 不显示。"""
         labels = {
             COL_SIZE: f"共 {src}" if src else "",
             COL_EST: f"共 {est}" if est else "",
             COL_ACTUAL: f"共 {actual}" if actual else "",
         }
-        self._hh.set_totals({c: i18n.tr(t) for c, t in labels.items() if t})
+        if self._hh.set_totals({c: i18n.tr(t) for c, t in labels.items() if t}):
+            self._reflow_totals()
 
     # ------------------------------------------------------------------ 冻结
     def set_busy(self, busy: bool) -> None:
